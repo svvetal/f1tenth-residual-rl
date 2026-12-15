@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "f1tenth-rl"
+version = "0.1.0"
+description = "Safe residual reinforcement learning for F1TENTH racing in simulation (SAC / PPO on top of classical controllers)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "f1tenth_gym @ git+https://github.com/f1tenth/f1tenth_gym.git@v1.0.0",
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "pyyaml>=6.0",
+    "pillow>=9.0",
+    "quadprog>=0.1.11",
+    "cvxpy>=1.4",
+    "osqp>=0.6.3",
+    "pandas>=2.0",
+    "matplotlib>=3.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "ruff>=0.4"]
+
+[tool.setuptools.packages.find]
+include = ["f1tenth_rl*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::UserWarning", "ignore::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 120
