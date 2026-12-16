@@ -8,7 +8,7 @@ raceline tracker, then tests how well they hold up under conditions they never t
 safety filter, domain randomisation, and stress tests on unseen tracks and actuator faults.
 **Read the [tyre-model limitation](#important-limitation-the-simulators-tyres-never-run-out-of-grip)
 before quoting any speed-up**: the simulator's tyres never saturate, and the learned policies
-exploit that. Stage 6 is the [report](paper/report.pdf).
+exploit that. Stage 6 is the [report](paper/report.pdf). The policies also run in the official F1TENTH [ROS 2 simulator](#ros-2-deployment-the-policies-run-unchanged-in-f1tenth_gym_ros).
 
 **Report:** [paper/report.pdf](paper/report.pdf) (4 pages, all stages and the tyre limitation).
 
@@ -264,6 +264,35 @@ Perturbations never seen in training, on the four training maps, 5 random-start 
   range) is removed by the min-pooling of the 1080 beams into 54. A 30% payload scales mass
   and yaw inertia together, which leaves the single-track model's equations unchanged.
 
+## ROS 2 deployment: the policies run unchanged in f1tenth_gym_ros
+
+![Pure Pursuit vs SAC residual in the F1TENTH ROS 2 simulator](results/ros/gbr_pp_vs_sac.gif)
+
+The trained controllers also drive the official F1TENTH ROS 2 simulator
+([f1tenth_gym_ros](https://github.com/f1tenth/f1tenth_gym_ros), `dev-humble`, RViz), through
+`ros/rl_drive_node.py`: it subscribes to `/scan` and `/ego_racecar/odom`, runs the policy at
+25 Hz and publishes `/drive` (`AckermannDriveStamped`). The bridge runs its own physics in
+wall-clock time, and the node rebuilds the policy's state from what ROS publishes (it has no
+direct access to slip or the actual steering angle). Every ROS lap finished, and lap times
+agree with this repo's Python simulator from the same starts:
+
+| Track | Controller | laps | ROS | Python | difference |
+|---|---|---|---|---|---|
+| GBR | Pure Pursuit | 4 | 31.90 s | 31.96 s | −0.06 s |
+| GBR | Tuned Pure Pursuit | 1 | 28.16 s | 28.28 s | −0.12 s |
+| GBR | SAC residual | 5 | 27.16 s | 27.15 s | +0.01 s |
+| GBR | SAC on tuned base + safety filter | 1 | 27.52 s | 26.80 s | +0.72 s |
+| GBR | GRU student | 1 | 26.72 s | 26.68 s | +0.04 s |
+| AUT / ESP / MCO | SAC residual | 4 each | 13.69 / 31.76 / 24.00 s | 13.65 / 31.73 / 23.95 s | +0.03 to +0.05 s |
+| AUT / ESP / MCO | Pure Pursuit | 3 each | 17.12 / 36.83 / 28.83 s | 17.13 / 36.85 / 28.88 s | −0.01 to −0.05 s |
+
+The filtered run is the exception: the filter's ~8 ms per step runs inside the real-time loop,
+so its commands arrive later than in the lock-stepped Python simulator. RViz videos of every run
+are in [`results/ros/videos/`](results/ros/videos) (top-down laps on all four tracks, a chase
+camera on GBR and the side-by-side above); `ros/record.sh` reproduces them on a hidden Xvfb
+display. The tyre limitation above applies here too, because the ROS bridge uses the same
+single-track gym model.
+
 ## Stages 2 to 4: learning on top of the tracker
 
 **Residual RL** ([`f1tenth_rl/rl/`](f1tenth_rl/rl)). The policy outputs a bounded correction
@@ -338,6 +367,9 @@ python scripts/evaluate_robustness.py RUNS --conditions unseen --filter --prefix
 python scripts/evaluate_robustness.py RUNS --conditions stress --filter --prefix stage5_stress
 python scripts/visualize_laps.py --track gbr pp pp_tuned results/models/sac_residual_s1   # figure + GIF
 pytest                                     # 27 tests, ~30 s
+
+# ROS 2 Humble + a built f1tenth_gym_ros (dev-humble) workspace in ~/f1tenth_ros_ws, Xvfb, ffmpeg
+ros/record.sh gbr results/models/sac_residual_s1 overview 1 gbr_sac -p start_s:=0.0   # video + lap time
 ```
 
 Tested with Python 3.13, NumPy 2.x, gymnasium 0.29.1 and cvxpy 1.9 on Linux.
@@ -367,6 +399,7 @@ tests/              geometry, raceline, controller and simulator tests
 | 4. Adaptation | 6–8 | **Done.** Randomise friction, delay and sensor noise; compare memoryless, GRU and teacher-student policies |
 | 5. Stress tests | 8–9 | **Done.** Unseen tracks, actuator and sensor faults, saturating tyre model (exposed the tyre limitation) |
 | 6. Write-up | 10 | **Done.** [paper/report.pdf](paper/report.pdf), source in `paper/` |
+| ROS 2 deployment | extra | **Done.** Policies run in f1tenth_gym_ros; RViz videos; lap times match the Python sim |
 
 ## References
 

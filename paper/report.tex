@@ -252,6 +252,14 @@ baseline under it; we leave this to future work. We think the more transferable 
 methodological: check that learned behaviour stays within physical limits, such as lateral
 acceleration, before trusting a sim-only gain.
 
+\section{ROS 2 deployment}
+The same controllers run unchanged in the official F1TENTH ROS~2 simulator (f1tenth\_gym\_ros,
+Humble) through a node that subscribes to LiDAR and odometry and publishes Ackermann commands at
+25\,Hz, with the bridge simulating in wall-clock time. All ROS laps finished, and lap times match
+the Python simulator within 0.16\,s on all four tracks (GBR: Pure Pursuit 31.90 vs 31.96\,s, SAC
+residual 27.16 vs 27.15\,s). The safety-filtered run is 0.7\,s slower in ROS because the filter's
+$\approx$8\,ms per step runs inside the real-time loop. RViz videos are in the repository.
+
 \section{Limitations}
 Simulation only; 1--3 seeds per method; four training tracks; the tyre issue above; the
 filter is only as good as its model, which also explains its failures at low grip.

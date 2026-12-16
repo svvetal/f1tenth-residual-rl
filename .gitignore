@@ -6,3 +6,4 @@ runs/
 *.zip
 logs/
 maps_unseen/
+ros/out/
