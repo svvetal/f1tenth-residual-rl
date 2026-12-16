@@ -1,0 +1,60 @@
+{
+  "algo": "sac",
+  "mode": "residual",
+  "name": "sac_residual_s0",
+  "args": {
+    "algo": "sac",
+    "mode": "residual",
+    "tracks": "['aut', 'esp', 'gbr', 'mco']",
+    "steps": "500000",
+    "n_envs": "3",
+    "seed": "0",
+    "eval_freq": "25000",
+    "eval_trials": "3",
+    "device": "auto",
+    "name": "sac_residual_s0",
+    "out": "runs",
+    "base": "pp",
+    "safety_filter": "False",
+    "randomize": "False",
+    "history": "1",
+    "privileged": "False",
+    "buffer_size": "500000",
+    "torch_threads": "2",
+    "max_steps": "1000"
+  },
+  "features": {
+    "mode": "residual",
+    "lidar_beams": 54,
+    "lidar_range": 10.0,
+    "preview_s": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.5,
+      6.0,
+      8.0,
+      10.0
+    ],
+    "d_steer_max": 0.1,
+    "d_speed_max": 2.0,
+    "e2e_speed_min": 1.0,
+    "e2e_speed_max": 8.0,
+    "history": 1,
+    "privileged": false,
+    "speed_cap": 8.0,
+    "base_speed_scale": 1.0,
+    "base_friction_limit": 1.5
+  },
+  "safety_filter": false,
+  "randomize": null,
+  "reward": {
+    "w_residual": 0.05,
+    "w_smooth": 0.05,
+    "crash_penalty": 10.0,
+    "w_intervene": 0.3,
+    "stall_window": 75,
+    "stall_progress": 0.5
+  }
+}

@@ -23,6 +23,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+rl = ["stable-baselines3>=2.3", "sb3-contrib>=2.3", "torch>=2.2", "tensorboard>=2.14"]
 dev = ["pytest>=7", "ruff>=0.4"]
 
 [tool.setuptools.packages.find]

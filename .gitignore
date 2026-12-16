@@ -4,3 +4,5 @@ __pycache__/
 .pytest_cache/
 runs/
 *.zip
+logs/
+maps_unseen/

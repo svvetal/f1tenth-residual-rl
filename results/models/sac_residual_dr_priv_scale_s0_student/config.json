@@ -1,0 +1,61 @@
+{
+  "algo": "student",
+  "mode": "residual",
+  "name": "sac_residual_dr_priv_scale_s0_student",
+  "teacher": "runs/sac_residual_dr_priv_scale_s0",
+  "features": {
+    "mode": "residual",
+    "lidar_beams": 54,
+    "lidar_range": 10.0,
+    "preview_s": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.5,
+      6.0,
+      8.0,
+      10.0
+    ],
+    "d_steer_max": 0.1,
+    "d_speed_max": 2.0,
+    "speed_residual": "scale",
+    "speed_log_range": 0.45,
+    "e2e_speed_min": 1.0,
+    "e2e_speed_max": 8.0,
+    "history": 1,
+    "privileged": false,
+    "speed_cap": 8.0,
+    "base_speed_scale": 1.0,
+    "base_friction_limit": 1.5
+  },
+  "randomize": {
+    "mu_scale": [
+      0.6,
+      1.1
+    ],
+    "delay_steps": [
+      0,
+      2
+    ],
+    "scan_noise": [
+      0.0,
+      0.05
+    ],
+    "odom_noise": [
+      0.0,
+      0.2
+    ]
+  },
+  "args": {
+    "teacher": "runs/sac_residual_dr_priv_scale_s0",
+    "checkpoint": "best_model.zip",
+    "iters": "12",
+    "steps_per_iter": "20000",
+    "n_envs": "3",
+    "epochs": "4.0",
+    "window": "64",
+    "batch": "64",
+    "seed": "0"
+  }
+}

@@ -47,6 +47,7 @@ VEHICLE_PARAMS: dict = {
     "length": 0.58,
 }
 WHEELBASE = VEHICLE_PARAMS["lf"] + VEHICLE_PARAMS["lr"]
+MAX_RANGE = 30.0  # gym LiDAR max range [m]
 
 
 @dataclass
@@ -64,6 +65,26 @@ class SimConfig:
     @property
     def control_dt(self) -> float:
         return self.timestep * self.control_steps
+
+
+@dataclass
+class Conditions:
+    """Perturbations of the nominal simulator, for domain randomisation and stress tests (Stage 4)."""
+
+    mu_scale: float = 1.0  # tyre friction multiplier
+    delay_steps: int = 0  # extra actuation delay, in control steps (40 ms each at 25 Hz)
+    scan_noise: float = 0.0  # LiDAR range noise std [m]
+    odom_noise: float = 0.0  # speed / yaw-rate noise std [m/s, rad/s]
+    # Stage 5 stress tests only (not randomised in training, not seen by privileged teachers)
+    steer_bias: float = 0.0  # constant steering offset added to every command [rad]
+    speed_gain: float = 1.0  # actual / commanded speed set-point (weak motor < 1)
+    mass_scale: float = 1.0  # payload: mass and yaw inertia multiplier
+    scan_dropout: float = 0.0  # fraction of LiDAR beams that return max range each scan
+
+    def as_vector(self) -> np.ndarray:
+        """Normalised vector for privileged (teacher) observations."""
+        return np.array([self.mu_scale - 1.0, self.delay_steps / 3.0, self.scan_noise / 0.05,
+                         self.odom_noise / 0.2], dtype=np.float32)
 
 
 @dataclass
@@ -134,6 +155,18 @@ class RaceSim:
         self._dist = 0.0
         self._hint = None
         self._progress = 0.0
+        self.conditions = Conditions()
+        self._cmd_queue: list[np.ndarray] = []
+
+    def set_conditions(self, cond: Conditions) -> None:
+        """Apply perturbations; they persist across resets until changed."""
+        if (cond.mu_scale, cond.mass_scale) != (self.conditions.mu_scale, self.conditions.mass_scale):
+            params = copy.deepcopy(self.cfg.params)
+            params["mu"] = self.cfg.params["mu"] * cond.mu_scale
+            params["m"] = self.cfg.params["m"] * cond.mass_scale
+            params["I"] = self.cfg.params["I"] * cond.mass_scale
+            self.env.update_params(params)
+        self.conditions = cond
 
     # ------------------------------------------------------------------ helpers
     def _in_wall(self, pose: np.ndarray) -> bool:
@@ -149,10 +182,18 @@ class RaceSim:
 
     def _state(self, obs) -> VehicleState:
         o = obs["agent_0"]
+        c = self.conditions
+        scan, v, yaw_rate = o["scan"], float(o["linear_vel_x"]), float(o["ang_vel_z"])
+        if c.scan_noise > 0:
+            scan = np.maximum(scan + self.rng.normal(0.0, c.scan_noise, scan.shape), 0.0)
+        if c.scan_dropout > 0:
+            scan = np.where(self.rng.random(scan.shape) < c.scan_dropout, MAX_RANGE, scan)
+        if c.odom_noise > 0:
+            v += float(self.rng.normal(0.0, c.odom_noise))
+            yaw_rate += float(self.rng.normal(0.0, c.odom_noise))
         return VehicleState(
             x=float(o["pose_x"]), y=float(o["pose_y"]), yaw=float(o["pose_theta"]),
-            v=float(o["linear_vel_x"]), yaw_rate=float(o["ang_vel_z"]), beta=float(o["beta"]),
-            steer=float(o["delta"]), scan=o["scan"],
+            v=v, yaw_rate=yaw_rate, beta=float(o["beta"]), steer=float(o["delta"]), scan=scan,
         )
 
     def _info(self, state: VehicleState, gym_collision: bool) -> StepInfo:
@@ -170,6 +211,11 @@ class RaceSim:
         )
 
     # --------------------------------------------------------------------- API
+    @property
+    def distance(self) -> float:
+        """Signed arclength driven along the centerline since the last reset [m]."""
+        return self._dist
+
     def reset(self, s0: float | None = None, pose: np.ndarray | None = None) -> tuple[VehicleState, StepInfo]:
         """Reset at standstill. ``s0`` = start arclength on the centerline (random if None)."""
         if pose is None:
@@ -181,11 +227,16 @@ class RaceSim:
         self._dist = 0.0
         self._progress = 0.0
         self._s_prev, _, self._hint = self.track.centerline.project(pose)
+        self._cmd_queue = [np.zeros((1, 2))] * self.conditions.delay_steps
         state = self._state(obs)
         return state, self._info(state, False)
 
     def step(self, steer: float, speed: float) -> tuple[VehicleState, StepInfo]:
-        action = np.array([[steer, speed]], dtype=np.float64)
+        c = self.conditions
+        action = np.array([[steer + c.steer_bias, speed * c.speed_gain]], dtype=np.float64)
+        if self.conditions.delay_steps > 0:
+            self._cmd_queue.append(action)
+            action = self._cmd_queue.pop(0)
         collided = False
         for _ in range(self.cfg.control_steps):
             obs, _, _, _, _ = self.env.step(action)

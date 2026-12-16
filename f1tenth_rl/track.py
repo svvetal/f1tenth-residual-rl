@@ -21,6 +21,8 @@ from scipy.spatial import cKDTree
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 MAPS_DIR = REPO_ROOT / "maps"
+# held-out test tracks, fetched by scripts/fetch_unseen_tracks.py (GPL-3, so not bundled)
+UNSEEN_MAPS_DIR = REPO_ROOT / "maps_unseen"
 
 
 def wrap_angle(a):
@@ -145,8 +147,10 @@ class MapSpec:
 class Track:
     """Everything the simulator and the controllers need to know about one map."""
 
-    def __init__(self, name: str, maps_dir: pathlib.Path = MAPS_DIR):
+    def __init__(self, name: str, maps_dir: pathlib.Path | None = None):
         self.name = name
+        if maps_dir is None:
+            maps_dir = MAPS_DIR if (MAPS_DIR / name).exists() else UNSEEN_MAPS_DIR
         self.dir = pathlib.Path(maps_dir) / name
         if not self.dir.exists():
             raise FileNotFoundError(f"No map directory {self.dir}")

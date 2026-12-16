@@ -1,0 +1,80 @@
+{
+  "algo": "sac",
+  "mode": "residual",
+  "name": "sac_residual_dr_priv_scale_s0",
+  "args": {
+    "algo": "sac",
+    "mode": "residual",
+    "tracks": "['aut', 'esp', 'gbr', 'mco']",
+    "steps": "500000",
+    "n_envs": "3",
+    "seed": "0",
+    "eval_freq": "25000",
+    "eval_trials": "3",
+    "device": "auto",
+    "name": "sac_residual_dr_priv_scale_s0",
+    "out": "runs",
+    "base": "pp",
+    "safety_filter": "False",
+    "randomize": "True",
+    "history": "1",
+    "privileged": "True",
+    "buffer_size": "500000",
+    "torch_threads": "2",
+    "speed_residual": "scale",
+    "max_steps": "1000"
+  },
+  "features": {
+    "mode": "residual",
+    "lidar_beams": 54,
+    "lidar_range": 10.0,
+    "preview_s": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.5,
+      6.0,
+      8.0,
+      10.0
+    ],
+    "d_steer_max": 0.1,
+    "d_speed_max": 2.0,
+    "speed_residual": "scale",
+    "speed_log_range": 0.45,
+    "e2e_speed_min": 1.0,
+    "e2e_speed_max": 8.0,
+    "history": 1,
+    "privileged": true,
+    "speed_cap": 8.0,
+    "base_speed_scale": 1.0,
+    "base_friction_limit": 1.5
+  },
+  "safety_filter": false,
+  "randomize": {
+    "mu_scale": [
+      0.6,
+      1.1
+    ],
+    "delay_steps": [
+      0,
+      2
+    ],
+    "scan_noise": [
+      0.0,
+      0.05
+    ],
+    "odom_noise": [
+      0.0,
+      0.2
+    ]
+  },
+  "reward": {
+    "w_residual": 0.05,
+    "w_smooth": 0.05,
+    "crash_penalty": 10.0,
+    "w_intervene": 0.3,
+    "stall_window": 75,
+    "stall_progress": 0.5
+  }
+}

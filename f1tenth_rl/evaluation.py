@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field
 import numpy as np
 
 from .controllers.base import Controller
-from .sim import RaceSim, SimConfig
+from .sim import Conditions, RaceSim, SimConfig
 from .track import Track
 
 
@@ -93,9 +93,12 @@ def evaluate(
     seed: int = 12345,
     sim_cfg: SimConfig | None = None,
     record: bool = False,
+    conditions: Conditions | None = None,
 ) -> list[LapResult]:
-    """Run ``n_trials`` random-start laps of ``controller`` on ``track``."""
+    """Run ``n_trials`` random-start laps of ``controller`` on ``track`` (optionally perturbed)."""
     sim = RaceSim(track, sim_cfg, seed=seed)
+    if conditions is not None:
+        sim.set_conditions(conditions)
     rng = np.random.default_rng(seed)
     starts = rng.uniform(0.0, track.length, size=n_trials)
     results = [run_lap(sim, controller, float(s0), trial=i, record=record) for i, s0 in enumerate(starts)]

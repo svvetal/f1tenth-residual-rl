@@ -32,6 +32,7 @@ class PurePursuitConfig:
     max_steer: float = 0.4  # rad
     friction_limit: float = 1.5  # lateral "g" used to cap speed from steering
     speed_scale: float = 1.0  # multiply raceline speeds (for ablations)
+    speed_cap: float = 8.0  # m/s, raceline top speed; only binds when speed_scale > 1
 
 
 class PurePursuit(Controller):
@@ -70,4 +71,4 @@ class PurePursuit(Controller):
         v_ref = float(rl.interp(s, rl.vx)) * self.cfg.speed_scale
         if abs(steer) > 0.03:
             v_ref = min(v_ref, np.sqrt(self.cfg.friction_limit * GRAVITY * WHEELBASE / np.tan(abs(steer))))
-        return steer, float(v_ref)
+        return steer, float(min(v_ref, self.cfg.speed_cap))
