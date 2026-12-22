@@ -1,0 +1,9 @@
+controller,track,steps,crashed,distance_m,progress,correction,jerk,crash,total,mean_value
+Pure Pursuit,aut,1000,False,226.836,708.863,0.0,0.0,0.0,708.863,70.892
+Pure Pursuit,esp,1000,False,260.186,813.082,0.0,0.0,0.0,813.082,80.809
+Pure Pursuit,gbr,1000,False,257.965,806.141,0.0,0.0,0.0,806.141,78.008
+Pure Pursuit,mco,1000,False,249.439,779.498,0.0,0.0,0.0,779.498,77.552
+Residual SAC,aut,1000,False,284.144,887.95,-61.205,-3.292,0.0,823.454,82.578
+Residual SAC,esp,1000,False,301.589,942.466,-49.046,-6.101,0.0,887.319,87.764
+Residual SAC,gbr,1000,False,300.291,938.409,-60.427,-3.359,0.0,874.623,86.911
+Residual SAC,mco,1000,False,299.109,934.717,-60.956,-6.311,0.0,867.449,87.447

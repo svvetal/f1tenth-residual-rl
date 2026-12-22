@@ -1,0 +1,84 @@
+{
+  "race": [
+    {
+      "car": "Pure Pursuit",
+      "lap_time": 32.0000000000022,
+      "crashed": false,
+      "progress": 0.995
+    },
+    {
+      "car": "Tuned Pure Pursuit",
+      "lap_time": 28.28000000000162,
+      "crashed": false,
+      "progress": 0.996
+    },
+    {
+      "car": "Residual SAC",
+      "lap_time": 27.160000000001446,
+      "crashed": false,
+      "progress": 0.996
+    }
+  ],
+  "residual": [
+    {
+      "car": "Residual SAC",
+      "lap_time": 23.960000000000946,
+      "crashed": false,
+      "progress": 0.995
+    }
+  ],
+  "filter": [
+    {
+      "car": "Without filter",
+      "lap_time": null,
+      "crashed": true,
+      "progress": 0.116
+    },
+    {
+      "car": "With safety filter",
+      "lap_time": 14.27999999999974,
+      "crashed": false,
+      "progress": 0.998
+    }
+  ],
+  "delay": [
+    {
+      "car": "Pure Pursuit",
+      "lap_time": 35.28000000000155,
+      "crashed": false,
+      "progress": 0.996
+    },
+    {
+      "car": "SAC, one frame",
+      "lap_time": null,
+      "crashed": true,
+      "progress": 0.173
+    },
+    {
+      "car": "SAC, 4-frame history",
+      "lap_time": 28.640000000001677,
+      "crashed": false,
+      "progress": 0.996
+    }
+  ],
+  "grip": [
+    {
+      "car": "Pure Pursuit, retuned",
+      "lap_time": 35.5200000000015,
+      "crashed": false,
+      "progress": 0.996
+    },
+    {
+      "car": "SAC, unlimited grip",
+      "lap_time": null,
+      "crashed": true,
+      "progress": 0.105
+    },
+    {
+      "car": "SAC, grip-limited",
+      "lap_time": 33.400000000001924,
+      "crashed": false,
+      "progress": 0.996
+    }
+  ]
+}

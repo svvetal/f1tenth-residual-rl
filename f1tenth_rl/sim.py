@@ -8,7 +8,7 @@ The wrapper adds what the raw gym lacks for benchmarking:
 * a footprint-vs-map collision check (in addition to the gym's iTTC check),
 * a flat ``VehicleState`` the controllers consume.
 
-Later stages (residual RL, safety filter, domain randomisation) build on
+The residual RL, safety filter and domain randomisation code builds on
 ``RaceSim`` rather than on the gym directly, so their numbers stay comparable
 with the classical baselines.
 """

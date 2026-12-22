@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Residual RL for F1TENTH racing</title>
+<meta name="description" content="A Soft Actor-Critic policy that corrects a classical racing controller, a safety filter that stops it crashing, and what happened when the simulator's tyres became realistic.">
+<meta property="og:title" content="Residual RL for F1TENTH racing">
+<meta property="og:description" content="A learned correction on top of a classical racing controller, with a predictive safety filter.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="https://svvetal.github.io/f1tenth-residual-rl/media/grip.jpg">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' fill='%2317191c'/><path d='M5 22 C10 5 18 29 27 9' fill='none' stroke='%23e8304d' stroke-width='5'/></svg>">
+<link rel="preload" href="fonts/BarlowCondensed-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top"><div>
+  <div>
+    <h1>Racing faster with residual RL, on tyres that can lose grip</h1>
+    <p class="lede">A reinforcement learning policy corrects a classical racing controller on a 1:10-scale F1TENTH car in simulation. It was fast, until I gave the tyres a limit. This page covers how it works, how it broke and what fixed it.</p>
+    <p class="by"><b>Shubham Vetal</b><br>Robotic Systems Development (MRSD), The Robotics Institute, Carnegie Mellon University</p>
+    <ul class="go">
+      <li><a href="https://github.com/svvetal/f1tenth-residual-rl/blob/main/paper/corl/report.pdf">Report (PDF)</a></li>
+      <li><a href="https://github.com/svvetal/f1tenth-residual-rl">Code and policies</a></li>
+      <li><a href="#results">Results</a></li>
+      <li><a href="#references">References</a></li>
+    </ul>
+  </div>
+  <table class="board">
+    <caption>Timing board</caption>
+    <thead><tr><th scope="col">Lap time as a share of Pure Pursuit's</th><th scope="col">Lap</th><th scope="col">Finished</th></tr></thead>
+    <tbody>
+      <tr class="grp"><th colspan="3">The simulator's own tyres, unlimited grip</th></tr>
+      <tr class="us"><td>Residual SAC</td><td>0.838</td><td>78 / 80</td></tr>
+      <tr><td>Pure Pursuit, tuned for speed</td><td>0.874</td><td>40 / 40</td></tr>
+      <tr><td>Pure Pursuit</td><td>1.000</td><td>40 / 40</td></tr>
+      <tr class="grp"><th colspan="3">Tyres with a grip limit</th></tr>
+      <tr class="us"><td>Residual SAC, retrained</td><td>1.041</td><td>306 / 320</td></tr>
+      <tr><td>Pure Pursuit, retuned</td><td>1.107</td><td>160 / 160</td></tr>
+      <tr><td>Residual SAC, before retraining</td><td>none</td><td>0 / 320</td></tr>
+    </tbody>
+  </table>
+</div></header>
+<div class="kerb"></div>
+
+<div class="page">
+<nav class="toc" aria-label="Contents"><ol>
+  <li><a href="#summary">Summary</a></li>
+  <li><a href="#problem">The problem</a></li>
+  <li><a href="#method">Method</a></li>
+  <li><a href="#reward">The reward</a></li>
+  <li><a href="#setup">How I tested it</a></li>
+  <li><a href="#results">Results</a></li>
+  <li><a href="#grip">Tyres that lose grip</a></li>
+  <li><a href="#ros">ROS 2</a></li>
+  <li><a href="#learned">What I learned</a></li>
+  <li><a href="#limits">Limits</a></li>
+  <li><a href="#next">Future work</a></li>
+  <li><a href="#run">Reproduce it</a></li>
+  <li><a href="#references">References</a></li>
+</ol></nav>
+
+<main>
+<section id="summary">
+  <h2>Summary</h2>
+  <p>I trained a Soft Actor-Critic policy to make small corrections to a classical racing controller. In the standard simulator it laps 16.2% faster than Pure Pursuit, and 4.2% faster than a version of Pure Pursuit I had tuned for speed. A filter that simulates each command before sending it removed every crash on the training tracks.</p>
+  <p>Then I found that part of the speed came from tyres that never lose grip. With realistic tyres, the same policies crashed on all 320 test laps. Retraining with a grip limit fixed most of that: the new policies finish 96% of laps and are 6.0% faster than Pure Pursuit retuned for the same tyres.</p>
+  <figure><video controls autoplay muted loop playsinline poster="media/grip.jpg" src="media/grip.mp4"></video>
+    <figcaption><b>Three controllers on tyres that can lose grip.</b> The first policy (amber) learned with unlimited grip and crashes after 3.2 s. Retrained with a grip limit (red), it finishes 2.1 s ahead of Pure Pursuit retuned for the same tyres (grey).</figcaption></figure>
+</section>
+
+<section id="problem">
+  <h2>A classical controller leaves speed unused</h2>
+  <p>F1TENTH is a 1:10-scale racing platform used for research and teaching<sup class="c">[<a href="#ref-1">1</a>]</sup>. A common classical approach plans a racing line once, offline<sup class="c">[<a href="#ref-2">2</a>]</sup>, and follows it with a tracker such as Pure Pursuit<sup class="c">[<a href="#ref-3">3</a>]</sup>. That is reliable and easy to understand. But the tracker knows nothing about tyre slip, actuator lag or how much room is left on the track, so its speed plan has to be cautious.</p>
+  <p>RL can find that speed, and has beaten expert players in racing games<sup class="c">[<a href="#ref-4">4</a>, <a href="#ref-5">5</a>]</sup>. Replacing the controller entirely means learning to drive from nothing, with crashes along the way. Residual RL sits in between: keep the controller and learn only a correction<sup class="c">[<a href="#ref-6">6</a>, <a href="#ref-7">7</a>]</sup>. It has already been used for F1TENTH racing, in simulation<sup class="c">[<a href="#ref-8">8</a>]</sup> and on a real car<sup class="c">[<a href="#ref-9">9</a>]</sup>. My questions were how much it adds over a well-tuned controller, and how much of that is real.</p>
+  <p class="cap"><b>Table 1.</b> What each part of the project was for, and what it measured.</p>
+  <div class="scroll"><table>
+    <thead><tr><th>Classical problem</th><th>What I used</th><th>Measured result</th></tr></thead>
+    <tbody>
+      <tr><td>Speed is set by a cautious plan</td><td>Residual SAC on top of Pure Pursuit</td><td>16.2% less lap time than standard Pure Pursuit, 4.2% less than a tuned one</td></tr>
+      <tr><td>Pushing harder causes crashes</td><td>A filter that simulates 1.5 s ahead</td><td>0 crashes in 440 laps by 11 controllers</td></tr>
+      <tr><td>Commands arrive late</td><td>Randomised training and a 4-frame history</td><td>98% of laps finished with 80 ms extra delay; Pure Pursuit finishes 10%</td></tr>
+      <tr><td>Tyres run out of grip</td><td>Retraining on tyres with a grip limit</td><td>96% of laps finished, 6.0% less lap time than Pure Pursuit retuned for those tyres</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="method">
+  <h2>Keep the controller, learn the correction</h2>
+  <h3>One control step</h3>
+  <p>Twenty-five times a second, Pure Pursuit proposes a steering angle and a speed. The policy sees the same situation plus the LiDAR scan and nudges that proposal. A policy that outputs zero is exactly Pure Pursuit, so training starts from a car that already drives.</p>
+  <figure class="diagram"><img src="img/control-loop.svg" alt="Block diagram. The raceline feeds Pure Pursuit. Its command is added to a small correction from the SAC policy, passes a safety filter, and drives the car. Sensor readings return to both controllers." width="1120" height="400"></figure>
+
+  <h3>What the policy sees and does</h3>
+  <p>The observation has 80 numbers: 54 LiDAR sectors (the closest return in each), speed, yaw rate, slip, steering angle, distance and heading error to the racing line, the line's curvature and speed at eight points up to 10 m ahead, the Pure Pursuit command and the previous command. The two outputs, <i>a</i>, become a small steering change and a speed change:</p>
+  <p class="eq">steering = Pure Pursuit + 0.10 a<sub>1</sub> <span>rad</span> &emsp; speed = Pure Pursuit + 2 a<sub>2</sub> <span>m/s</span></p>
+  <p>Policies that must cope with low grip scale the speed instead, by 0.64 to 1.57, so that they can slow down a lot. <a href="#reward">Section 4</a> explains the reward.</p>
+
+  <h3>The training loop</h3>
+  <p>The main policies use Soft Actor-Critic (SAC)<sup class="c">[<a href="#ref-10">10</a>]</sup>. For comparison I trained residual policies with PPO<sup class="c">[<a href="#ref-11">11</a>]</sup>, and an end-to-end PPO policy that outputs the full command and never sees the racing line. All use Stable-Baselines3<sup class="c">[<a href="#ref-12">12</a>]</sup>.</p>
+  <figure class="diagram"><img src="img/training-loop.svg" alt="Block diagram of the training loop. Drive on a random track, score progress and crashes, store transitions in a replay buffer, update two critics and the actor, and drive again. Every 25,000 steps timed laps select the best checkpoint." width="1120" height="330"></figure>
+
+  <h3>The safety filter</h3>
+  <p>Before a command reaches the car, the filter simulates it for one step and then hands over to a slow backup controller for the rest of 1.5 s. If the car stays 8 cm clear of every wall, the command is sent. If not, the backup drives this step. This is the backup-controller form of a predictive safety filter<sup class="c">[<a href="#ref-13">13</a>, <a href="#ref-14">14</a>]</sup>. It takes about 3 ms per step.</p>
+  <figure class="diagram"><img src="img/safety-filter.svg" alt="Block diagram of the safety filter. The proposed command is simulated for 1.5 seconds followed by the backup controller. If the car stays 8 centimetres clear of the walls the command is sent, otherwise the backup command is sent." width="1120" height="270"></figure>
+
+  <h3>Coping with a car that changes</h3>
+  <p>Randomised training draws new friction, actuation delay and sensor noise for every episode, a method known as domain randomisation<sup class="c">[<a href="#ref-15">15</a>, <a href="#ref-16">16</a>]</sup>. On top of that I compared four ways to adapt: no memory, the last four observations, a recurrent network, and a teacher that is told the true conditions and passes its skill to a student that is not<sup class="c">[<a href="#ref-17">17</a>]</sup>. The student is trained on laps it drives itself, as in DAgger<sup class="c">[<a href="#ref-18">18</a>]</sup>.</p>
+</section>
+
+<section id="reward">
+  <h2>The reward: what the policy is paid for</h2>
+  <p>Reinforcement learning has no notion of a good lap. It only sees one number, 25 times a second, and learns to make the sum of those numbers large. So the design of that number decides how the car drives. Mine has one term that pays and three that charge:</p>
+  <div class="req"><span class="lhs"><math display="inline"><mrow><msub><mi>r</mi><mi>t</mi></msub></mrow></math></span><span class="op">=</span><span class="term prog"><math display="block"><mrow><mfrac><mrow><mi>&#x00394;</mi><msub><mi>s</mi><mi>t</mi></msub></mrow><mrow><msub><mi>v</mi><mrow><mo>max</mo></mrow></msub><mspace width="0.167em" /><mi>&#x00394;</mi><mi>t</mi></mrow></mfrac></mrow></math><small>progress</small></span><span class="op">−</span><span class="term corr"><math display="block"><mrow><mn>0.05</mn><mspace width="0.167em" /><mo>&#x02016;</mo><msub><mi>a</mi><mi>t</mi></msub><msup><mo>&#x02016;</mo><mn>2</mn></msup></mrow></math><small>size of the correction</small></span><span class="op">−</span><span class="term jerk"><math display="block"><mrow><mn>0.05</mn><mspace width="0.167em" /><mo>&#x02016;</mo><msub><mi>a</mi><mi>t</mi></msub><mo>&#x02212;</mo><msub><mi>a</mi><mrow><mi>t</mi><mo>&#x02212;</mo><mn>1</mn></mrow></msub><msup><mo>&#x02016;</mo><mn>2</mn></msup></mrow></math><small>change since the last step</small></span><span class="op">−</span><span class="term crash"><math display="block"><mrow><mn>10</mn><mo>&#x000B7;</mo><mrow><mn mathvariant="bold">1</mn></mrow><mo stretchy="false">[</mo><mrow><mi mathvariant="normal">c</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">s</mi><mi mathvariant="normal">h</mi></mrow><mo stretchy="false">]</mo></mrow></math><small>hitting a wall</small></span></div>
+  <p>Here <math display="inline"><mrow><mi>&#x00394;</mi><msub><mi>s</mi><mi>t</mi></msub></mrow></math> is the distance gained along the track's centerline in this step, <math display="inline"><mrow><msub><mi>v</mi><mrow><mo>max</mo></mrow></msub><mo>&#x0003D;</mo><mn>8</mn></mrow></math> m/s is the car's speed cap, <math display="inline"><mrow><mi>&#x00394;</mi><mi>t</mi><mo>&#x0003D;</mo><mn>0.04</mn></mrow></math> s is the time between commands, and <math display="inline"><mrow><msub><mi>a</mi><mi>t</mi></msub></mrow></math> is the pair of corrections, each between −1 and 1. The policy maximises the discounted sum</p>
+  <div class="math"><math display="block"><mrow><msub><mi>G</mi><mi>t</mi></msub><mo>&#x0003D;</mo><munderover><mo>&#x02211;</mo><mrow><mi>k</mi><mo>&#x0003D;</mo><mn>0</mn></mrow><mrow><mo>&#x0221E;</mo></mrow></munderover><msup><mi>&#x003B3;</mi><mrow><mi>k</mi></mrow></msup><mspace width="0.167em" /><msub><mi>r</mi><mrow><mi>t</mi><mo>&#x0002B;</mo><mi>k</mi></mrow></msub><mo>&#x0002C;</mo><mspace width="2em" /><mi>&#x003B3;</mi><mo>&#x0003D;</mo><mn>0.99</mn></mrow></math></div>
+  <p>SAC also adds a small bonus for keeping its actions varied while it trains<sup class="c">[<a href="#ref-10">10</a>]</sup>. Its weight is tuned automatically, so I leave it out here. Runs trained with the safety filter on have one more charge, 0.3 for each step the filter takes over. An episode also stops, with no fine, after 40 s or if the car gains less than half a metre in 3 s.</p>
+
+  <h3>Progress: speed, but only in the right direction</h3>
+  <p>The most the car can cover in one step at top speed is 8 × 0.04 = 0.32 m. Dividing by that turns metres into a score of about 1 per step:</p>
+  <div class="math"><math display="block"><mrow><mfrac><mrow><mi>&#x00394;</mi><msub><mi>s</mi><mi>t</mi></msub></mrow><mrow><mn>0.32</mn><mtext>&#x000A0;</mtext><mtext>m</mtext></mrow></mfrac><mo>&#x02248;</mo><mfrac><mrow><mtext>speed&#x000A0;along&#x000A0;the&#x000A0;track</mtext></mrow><mrow><mn>8</mn><mtext>&#x000A0;</mtext><mtext>m/s</mtext></mrow></mfrac></mrow></math></div>
+  <p>Driving at 4 m/s earns 0.5 per step, and driving at 8 m/s earns 1. Driving in circles earns nothing, which is why I pay for progress and not for speed. Distance is measured on the centerline, so taking the inside of a corner covers those metres sooner and briefly earns more than 1. The policy is rewarded for a good line without ever being told to follow one. Progress rewards are common in RL racing<sup class="c">[<a href="#ref-4">4</a>, <a href="#ref-5">5</a>]</sup>.</p>
+  <p>One full lap is always worth the same number of points, however long it takes, because the metres add up to the track length <math display="inline"><mrow><mi>L</mi></mrow></math>:</p>
+  <div class="math"><math display="block"><mrow><munder><mo>&#x02211;</mo><mrow><mi>t</mi><mspace width="0.167em" /><mo>&#x02208;</mo><mspace width="0.167em" /><mtext>lap</mtext></mrow></munder><mfrac><mrow><mi>&#x00394;</mi><msub><mi>s</mi><mi>t</mi></msub></mrow><mrow><mn>0.32</mn></mrow></mfrac><mo>&#x0003D;</mo><mfrac><mrow><mi>L</mi></mrow><mrow><mn>0.32</mn></mrow></mfrac></mrow></math></div>
+  <p>Monaco is 179 m, so a lap there is worth 560 points.</p>
+  <p>So where does the pressure to be fast come from? From time. A reward arrives every 0.04 s whether the car is quick or slow, so a car that is 10% faster collects about 10% more in the same number of steps. Collecting this reward faster and finishing the lap sooner are the same thing.</p>
+
+  <h3>The discount: how far ahead the policy cares</h3>
+  <p>With <math display="inline"><mrow><mi>&#x003B3;</mi><mo>&#x0003D;</mo><mn>0.99</mn></mrow></math>, a reward 69 steps away counts half as much as one now. That is 2.8 s of driving. If the car earns a steady <math display="inline"><mrow><mover><mi>r</mi><mo stretchy="true">&#x000AF;</mo></mover></mrow></math> per step, everything still to come is worth</p>
+  <div class="math"><math display="block"><mrow><mi>V</mi><mo>&#x0003D;</mo><munderover><mo>&#x02211;</mo><mrow><mi>k</mi><mo>&#x0003D;</mo><mn>0</mn></mrow><mrow><mo>&#x0221E;</mo></mrow></munderover><msup><mn>0.99</mn><mrow><mi>k</mi></mrow></msup><mspace width="0.167em" /><mover><mi>r</mi><mo stretchy="true">&#x000AF;</mo></mover><mo>&#x0003D;</mo><mfrac><mrow><mover><mi>r</mi><mo stretchy="true">&#x000AF;</mo></mover></mrow><mrow><mn>1</mn><mo>&#x02212;</mo><mn>0.99</mn></mrow></mfrac><mo>&#x0003D;</mo><mn>100</mn><mspace width="0.167em" /><mover><mi>r</mi><mo stretchy="true">&#x000AF;</mo></mover></mrow></math></div>
+  <p>This is the most useful number on the page. On real laps the trained policy's future was worth about 86 points at any moment. Keep that in mind for the crash term.</p>
+
+  <h3>Crashing: the fine is small, the lost future is not</h3>
+  <p>Hitting a wall costs 10 points and ends the episode, so every later reward is lost too:</p>
+  <div class="math"><math display="block"><mrow><mtext>crash&#x000A0;cost</mtext><mo>&#x0003D;</mo><mn>10</mn><mo>&#x0002B;</mo><mi>V</mi><mo>&#x02248;</mo><mn>10</mn><mo>&#x0002B;</mo><mn>86</mn><mo>&#x0003D;</mo><mn>96</mn></mrow></math></div>
+  <p>About 90% of the punishment is the driving that no longer happens. This also shows how much risk the policy should accept. A faster corner that gains <math display="inline"><mrow><mi>&#x00394;</mi><mi>G</mi></mrow></math> points is worth taking only if the added chance of a crash <math display="inline"><mrow><mi>p</mi></mrow></math> is small enough:</p>
+  <div class="math"><math display="block"><mrow><mi>p</mi><mo>&#x0003C;</mo><mfrac><mrow><mi>&#x00394;</mi><mi>G</mi></mrow><mrow><mn>10</mn><mo>&#x0002B;</mo><mi>V</mi></mrow></mfrac></mrow></math></div>
+  <p>For example, carrying 1 m/s more for one second gains 25 × ⅛ ≈ 3.1 points. That pays off as long as it adds less than about 3% to the chance of crashing. The best strategy under this reward is therefore <i>almost</i> safe, not safe. A bigger fine lowers the threshold but never makes it zero, so the safety filter works outside the reward. Without the filter, this policy crashed in 2 of 80 laps.</p>
+
+  <h3>Correction size: stay with Pure Pursuit unless it pays</h3>
+  <p>The correction is charged by its square, summed over steering and speed:</p>
+  <div class="math"><math display="block"><mrow><mn>0.05</mn><mspace width="0.167em" /><mo>&#x02016;</mo><msub><mi>a</mi><mi>t</mi></msub><msup><mo>&#x02016;</mo><mn>2</mn></msup><mo>&#x0003D;</mo><mn>0.05</mn><mspace width="0.167em" /><mo stretchy="false">&#x00028;</mo><msubsup><mi>a</mi><mrow><mtext>steer</mtext></mrow><mn>2</mn></msubsup><mo>&#x0002B;</mo><msubsup><mi>a</mi><mrow><mtext>speed</mtext></mrow><mn>2</mn></msubsup><mo stretchy="false">&#x00029;</mo><mo>&#x02264;</mo><mn>0.1</mn></mrow></math></div>
+  <p>Squaring makes small nudges almost free. Half a correction costs a quarter as much as a full one. A full speed correction asks for 2 m/s more and costs 0.05 per step, which is what 0.4 m/s of progress earns. If the car can really use the extra speed, it earns up to 0.25 and the trade is good. If it cannot, the cheapest action is zero, which is plain Pure Pursuit.</p>
+
+  <h3>Change since the last step: no jerking</h3>
+  <p>The last term charges for moving the correction, not for having one. Swinging from full left to full right is a change of 2. Doing it in one step or spreading it evenly over <math display="inline"><mrow><mi>n</mi></mrow></math> steps costs</p>
+  <div class="math"><math display="block"><mrow><mn>0.05</mn><mo>&#x000B7;</mo><msup><mn>2</mn><mn>2</mn></msup><mo>&#x0003D;</mo><mn>0.2</mn><mspace width="2em" /><mtext>or</mtext><mspace width="2em" /><mi>n</mi><mo>&#x000B7;</mo><mn>0.05</mn><msup><mrow><mo stretchy="true" fence="true" form="prefix">&#x00028;</mo><mfrac><mrow><mn>2</mn></mrow><mrow><mi>n</mi></mrow></mfrac><mo stretchy="true" fence="true" form="postfix">&#x00029;</mo></mrow><mn>2</mn></msup><mo>&#x0003D;</mo><mfrac><mrow><mn>0.2</mn></mrow><mrow><mi>n</mi></mrow></mfrac></mrow></math></div>
+  <p>Ten small steps cost a tenth of one big one. A smooth policy is easier on a real steering motor, and it can still react fast when something is worth 0.2 points.</p>
+
+  <h3>The reward on a real lap</h3>
+  <p>I ran the training environment with the trained policy, and again with a zero correction, which is Pure Pursuit. The policy earns more where Pure Pursuit slows down, and pays a small, steady price for it.</p>
+  <figure><div id="chart-reward"></div>
+    <figcaption><b>Figure 1.</b> Reward per step on one lap of Monaco, averaged over 0.2 s. Above zero is progress, below zero is what the policy pays for its corrections.</figcaption></figure>
+  <p class="cap"><b>Table 2.</b> Points in one 40 s episode, averaged over the four training tracks. No episode crashed.</p>
+  <div class="scroll"><table class="num">
+    <thead><tr><th>Controller</th><th>Progress</th><th>Correction</th><th>Change</th><th>Crash</th><th>Total</th></tr></thead>
+    <tbody>
+      <tr><td>Pure Pursuit (zero correction)</td><td>776.9</td><td>0</td><td>0</td><td>0</td><td>776.9</td></tr>
+      <tr class="us"><td>Residual SAC</td><td>925.9</td><td>−57.9</td><td>−4.8</td><td>0</td><td>863.2</td></tr>
+    </tbody>
+  </table></div>
+  <p>The policy spends 63 points on corrections to gain 149 points of progress.</p>
+
+  <h3>What the reward explains, and what it missed</h3>
+  <ul>
+    <li><b>Why policies leaned on the safety filter.</b> When I trained with the filter on, each step it took over cost 0.3. By the same sum as before, being corrected on every step forever costs 0.3 × 100 = 30 points, about a third of one crash. Leaning on the filter was a sensible choice under my own reward.</li>
+    <li><b>Why nothing warned me about the tyres.</b> No term mentions grip, slip or lateral acceleration. Cornering at 2 g earned more progress and cost nothing extra, so the policy did it. <a href="#grip">Section 7</a> covers what I did about that.</li>
+    <li><b>What I would add.</b> A charge that starts only above the car's friction limit, such as <math display="inline"><mrow><mo>&#x02212;</mo><mi>w</mi><mspace width="0.167em" /><mo>max</mo><mo stretchy="false">&#x00028;</mo><mn>0</mn><mo>&#x0002C;</mo><mtext>&#x000A0;</mtext><mo stretchy="false">&#x0007C;</mo><msub><mi>a</mi><mrow><mtext>lat</mtext></mrow></msub><mo stretchy="false">&#x0007C;</mo><mo>&#x0002F;</mo><mi>g</mi><mo>&#x02212;</mo><mi>&#x003BC;</mi><msup><mo stretchy="false">&#x00029;</mo><mn>2</mn></msup></mrow></math>. It would stay at zero in normal driving. I have not trained with it.</li>
+  </ul>
+</section>
+
+<section id="setup">
+  <h2>The same starts for every controller</h2>
+  <p>The simulator is the F1TENTH gym<sup class="c">[<a href="#ref-1">1</a>]</sup>, which uses the CommonRoad single-track car model<sup class="c">[<a href="#ref-19">19</a>]</sup> at 100 Hz. The four training tracks come from a published F1TENTH benchmark<sup class="c">[<a href="#ref-20">20</a>]</sup>: Austria (AUT, 95 m), Spain (ESP, 237 m), Great Britain (GBR, 202 m) and Monaco (MCO, 179 m). My Pure Pursuit lap times are within 2 to 3% of the benchmark's own raceline tracker.</p>
+  <ul>
+    <li><b>Main comparison.</b> 10 laps per track from random standing starts, the same starts for every controller.</li>
+    <li><b>Robustness and faults.</b> 5 laps per track for each condition and policy.</li>
+    <li><b>Lap time.</b> Finished laps only, averaged per track, then over tracks, relative to standard Pure Pursuit.</li>
+    <li><b>A fair opponent.</b> Standard Pure Pursuit is deliberately cautious, so beating it proves little. I grid-searched its two speed settings and use the fastest crash-free version as the real opponent.</li>
+  </ul>
+  <p class="cap"><b>Table 3.</b> Training settings.</p>
+  <div class="scroll"><table class="num">
+    <thead><tr><th>Policy</th><th>Driving steps</th><th>Seeds</th><th>Batch</th><th>Learning rate</th><th>Network</th></tr></thead>
+    <tbody>
+      <tr><td>Residual SAC</td><td>0.5 M</td><td>2</td><td>256</td><td>3e-4</td><td>2 × 256</td></tr>
+      <tr><td>Residual PPO</td><td>2 M</td><td>2</td><td>512</td><td>3e-4</td><td>2 × 256</td></tr>
+      <tr><td>End-to-end PPO</td><td>5 M</td><td>1</td><td>512</td><td>3e-4</td><td>2 × 256</td></tr>
+      <tr><td>Residual SAC, grip-limited tyres</td><td>0.5 M</td><td>2</td><td>256</td><td>3e-4</td><td>2 × 256</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="results">
+  <h2>What the correction buys</h2>
+  <h3>Faster than a tuned controller, by less than it first seems</h3>
+  <p>Residual SAC is 16.2% quicker than standard Pure Pursuit. Against the tuned version the gain is 4.2%, on both seeds. About three quarters of the first number was a weak opponent.</p>
+  <figure><div id="chart-pace"></div>
+    <figcaption><b>Figure 2.</b> Each mark is one track, the bar is the mean. *Trained on the tuned Pure Pursuit, tested with the filter. LTV-MPC is a linear model predictive controller on the same racing line.</figcaption></figure>
+  <figure><video controls muted loop playsinline preload="none" poster="media/race.jpg" src="media/race.mp4"></video>
+    <figcaption><b>Same start, Great Britain.</b> Pure Pursuit takes 32.00 s, the tuned version 28.28 s and residual SAC 27.16 s.</figcaption></figure>
+  <figure><video controls muted loop playsinline preload="none" poster="media/residual.jpg" src="media/residual.mp4"></video>
+    <figcaption><b>Inside the policy.</b> One lap of Monaco. Grey is what Pure Pursuit asked for, red is what was sent to the car. The shaded gap is the learned part: mostly more speed through the corners, with small steering corrections to hold it.</figcaption></figure>
+  <p>Starting from a working controller also makes learning cheaper. The end-to-end policy used ten times as many driving steps as residual SAC, was still slower than tuned Pure Pursuit, and crashed in 4 of 40 laps.</p>
+  <figure><div id="chart-curves"></div>
+    <figcaption><b>Figure 3.</b> Average lap time of each checkpoint relative to Pure Pursuit, with a crash counted as 2.0. Lower is better. Every method swings widely, so I keep the best checkpoint, not the last.</figcaption></figure>
+
+  <h3>The filter removed every crash</h3>
+  <p>With the filter on, no controller crashed on the four training tracks, including a Pure Pursuit tuned to be reckless that crashes every lap by itself. That is 440 laps by 11 controllers. The price was 0.1 to 4% of lap time.</p>
+  <figure><video controls muted loop playsinline preload="none" poster="media/filter.jpg" src="media/filter.mp4"></video>
+    <figcaption><b>The same reckless controller, without and with the filter.</b> Amber dots mark steps where the backup took over. The line ahead of the car in the close-up is the filter's 1.5 s prediction.</figcaption></figure>
+  <figure><div id="chart-filter"></div>
+    <figcaption><b>Figure 4.</b> Crashes over 40 laps per trained policy, from the same starts with and without the filter.</figcaption></figure>
+  <p>The last row is a warning. Policies trained with the filter always on learned to lean on it, and crashed in 70% of laps once it was removed.</p>
+
+  <h3>Memory handles delay</h3>
+  <p>Randomised training raised the share of laps finished with 80 ms of extra delay from 0 to 65%. Four frames of history raised it to 98%, averaged over three seeds. With a short memory, the policy can compare what it asked for with what the car did. Low grip and delay together remain unsolved.</p>
+  <figure><video controls muted loop playsinline preload="none" poster="media/delay.jpg" src="media/delay.mp4"></video>
+    <figcaption><b>80 ms of added delay.</b> Pure Pursuit weaves but survives this particular start; over 20 laps it finishes 2. The policy without memory crashes. The policy with a four-frame history finishes.</figcaption></figure>
+  <figure><div id="chart-robust"></div>
+    <figcaption><b>Figure 5.</b> 20 laps per trained policy and condition, without the filter. The rows marked + are residual SAC with that ingredient added.</figcaption></figure>
+
+  <h3>Tracks it had never seen</h3>
+  <p>Budapest, Hockenheim, Monza and Oschersleben are longer than the training tracks and were never used for training or tuning. Residual SAC keeps an 8% advantage over Pure Pursuit there. The GRU student is the best of all: it finishes every lap, 10% faster.</p>
+  <figure><div id="chart-unseen"></div>
+    <figcaption><b>Figure 6.</b> Numbers beside the marks are laps finished. The filter fixes most of the crashes for about 1% of lap time.</figcaption></figure>
+
+  <h3>Faults in the car</h3>
+  <p>I then broke the car in ways that training had not covered. A motor that runs 10% fast crashes tuned Pure Pursuit on every lap. With the filter, every controller below finishes all of them, because the filter still predicts correctly how the car will grip.</p>
+  <figure><div id="chart-faults"></div>
+    <figcaption><b>Figure 7.</b> 20 laps per trained policy and fault.</figcaption></figure>
+  <p>That last point is also the filter's weakness. On the unseen tracks with 80% grip and extra delay, it plans with grip the car does not have, and it makes things worse: residual SAC finishes 19 of 40 laps with the filter and 29 without.</p>
+</section>
+
+<section id="grip">
+  <h2>The simulator was too kind, so I fixed it</h2>
+  <h3>Finding the problem</h3>
+  <p>The simulator's tyres never run out of grip: the more they slip, the harder they push back. The car's friction would allow about 1 g of cornering. Residual SAC spends 29% of a lap above that, and peaks at 2.3 to 2.6 g. Learning systems are known for finding this kind of gap in a simulator<sup class="c">[<a href="#ref-21">21</a>]</sup>, and it is a form of reward hacking<sup class="c">[<a href="#ref-22">22</a>]</sup>. Nothing in the reward or the learning curves showed it. Checking lateral acceleration did.</p>
+  <figure><div id="chart-cornering"></div>
+    <figcaption><b>Figure 8.</b> One lap of each training track per controller. The retrained policy (red) goes back to cornering that a real tyre could hold.</figcaption></figure>
+
+  <h3>Testing it</h3>
+  <p>I replaced the tyres with a Fiala brush model<sup class="c">[<a href="#ref-23">23</a>, <a href="#ref-24">24</a>]</sup>. It matches the original at small slip and then levels off at a set limit. Then I drove the same policies again. All 320 laps ended in a crash. Randomising friction does not help, because a scaled tyre without a limit still has no limit. Telling the safety filter about the limit rescued only 81 of the 320 laps.</p>
+
+  <h3>Fixing it</h3>
+  <p>I trained the residual policy again with a different grip limit in each of four parallel simulators, and retuned Pure Pursuit on the same four. I tested both on tyres with other limits. The new policies finished 306 of 320 laps and were 6.0% faster than the retuned controller, on both training seeds.</p>
+  <figure><div id="chart-grip"></div>
+    <figcaption><b>Figure 9.</b> 40 laps per trained policy and tyre, with 95% intervals. The first tyre is the simulator's own.</figcaption></figure>
+  <p class="cap"><b>Table 4.</b> The four tyre models with a limit, added up. Lap time is relative to Pure Pursuit on the original tyres.</p>
+  <div class="scroll"><table class="num">
+    <thead><tr><th>Controller</th><th>Laps finished</th><th>95% interval</th><th>Lap time</th></tr></thead>
+    <tbody>
+      <tr><td>Pure Pursuit</td><td>110 / 160</td><td>61 to 75%</td><td>1.015</td></tr>
+      <tr><td>Pure Pursuit, retuned for grip</td><td>160 / 160</td><td>98 to 100%</td><td>1.107</td></tr>
+      <tr><td>Residual SAC</td><td>0 / 320</td><td>0 to 1%</td><td>none</td></tr>
+      <tr><td>Residual SAC with a grip-aware filter</td><td>81 / 320</td><td>21 to 30%</td><td>not compared</td></tr>
+      <tr class="us"><td>Residual SAC, trained with a grip limit</td><td>306 / 320</td><td>93 to 97%</td><td>1.041</td></tr>
+    </tbody>
+  </table></div>
+  <p>This is a trade, not a clean win. Retuned Pure Pursuit finished every lap. Of the policy's 14 crashes, 13 were at the lowest grip limit, 12 of them on the Great Britain track.</p>
+</section>
+
+<section id="ros">
+  <h2>The same policies in ROS 2</h2>
+  <p>I wrapped the controllers in a ROS 2<sup class="c">[<a href="#ref-25">25</a>]</sup> Humble node that reads <code>/scan</code> and <code>/ego_racecar/odom</code> and publishes Ackermann commands to <code>/drive</code>. In the official F1TENTH simulator all 33 recorded laps finished. For residual SAC, average lap times on the four tracks were within 0.05 s of my training simulator.</p>
+  <figure><video controls muted loop playsinline preload="none" poster="media/ros-chase.jpg" src="media/ros-chase.mp4"></video>
+    <figcaption><b>Residual SAC in RViz, chase view.</b> Pink is the racing line and cyan points are LiDAR returns.</figcaption></figure>
+  <figure><video controls muted loop playsinline preload="none" poster="media/ros-compare.jpg" src="media/ros-compare.mp4"></video>
+    <figcaption><b>Two recorded ROS 2 laps of Great Britain.</b> Pure Pursuit on the left takes 32.0 s, residual SAC on the right takes 27.2 s.</figcaption></figure>
+</section>
+
+<section id="learned">
+  <h2>What I learned</h2>
+  <ul>
+    <li><b>Tune the baseline before claiming a win.</b> Most of my first speed-up disappeared once Pure Pursuit was tuned properly: 16.2% became 4.2%. The smaller number is the one that says what learning added.</li>
+    <li><b>A policy will use whatever the simulator gives it.</b> My fastest policies cornered at about 2 g, twice what this car's friction allows. I found it by checking a physical quantity, not by looking at reward.</li>
+    <li><b>Fix the simulator, not the symptom.</b> Randomising friction did not help, because the tyres still had no limit. A better safety filter did not rescue the old policies either. Training on tyres that saturate did.</li>
+    <li><b>A safety net changes what is learned.</b> Policies trained with the filter on relied on it. Training without it and adding it afterwards gave policies that were fast and could mostly drive alone.</li>
+    <li><b>A model-based filter is only as good as its model.</b> It handled a faulty motor perfectly and made low grip worse.</li>
+    <li><b>The last checkpoint is rarely the best one.</b> I select checkpoints with timed laps in which a crash counts as twice the normal lap time.</li>
+  </ul>
+</section>
+
+<section id="limits">
+  <h2>Limits</h2>
+  <ul>
+    <li><b>Simulation only.</b> No policy here has driven a physical car, and the tyre limit is a better model, not a measured one.</li>
+    <li><b>The headline speed-up belongs to the original simulator.</b> 16.2% and 4.2% were measured with unlimited grip. The grip-limited result is the more realistic one.</li>
+    <li><b>Few seeds.</b> Each result uses one to three training seeds.</li>
+    <li><b>Same tracks for the grip test.</b> Those runs trained and tested on the same four tracks, with different tyre limits.</li>
+    <li><b>Very low grip with delay is unsolved.</b> The best policy, a recurrent PPO with one seed, finishes 60% of those laps.</li>
+  </ul>
+</section>
+
+<section id="next">
+  <h2>Future work</h2>
+  <ul>
+    <li><b>Fit the tyres to a real car.</b> Measure a physical F1TENTH car's grip, train around that model and repeat the test on the car, as recent work has done with residual SAC on board<sup class="c">[<a href="#ref-9">9</a>]</sup>.</li>
+    <li><b>Combine the two robustness results.</b> Train with grip-limited tyres and randomised delay together. I studied them separately.</li>
+    <li><b>Give the filter a sense of grip.</b> Its failures come from assuming too much, so an online estimate should help.</li>
+    <li><b>Check physics during training.</b> Log lateral acceleration with every checkpoint, so that an exploit shows up on the first day.</li>
+  </ul>
+</section>
+
+<section id="run">
+  <h2>Reproduce it</h2>
+  <p>The trained policies and per-lap logs are in the repository. Every chart on this page is drawn from those logs.</p>
+<pre><code>git clone https://github.com/svvetal/f1tenth-residual-rl && cd f1tenth-residual-rl
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[rl,dev]"
+pip install --no-deps trajectory-planning-helpers==0.79
+
+python scripts/evaluate_rl.py results/models/sac_residual_s*   # the main comparison
+python scripts/measure_lateral_g.py                            # the check that found the exploit
+python scripts/render_videos.py race                           # re-drive and film a lap</code></pre>
+  <p>The <a href="https://github.com/svvetal/f1tenth-residual-rl/blob/main/paper/corl/report.pdf">report</a> has the full tables and training settings. The <a href="https://github.com/svvetal/f1tenth-residual-rl/blob/main/docs/EXPERIMENTS.md">experiment log</a> covers every stage, including what did not work.</p>
+</section>
+
+<section id="references">
+  <h2>References</h2>
+  <ol class="refs">
+    <li id="ref-1"><span><a href="https://proceedings.mlr.press/v123/o-kelly20a.html">F1TENTH: An Open-source Evaluation Environment for Continuous Control and Reinforcement Learning</a>. M. O'Kelly, H. Zheng, D. Karthik, R. Mangharam. PMLR 123, 2020.</span></li>
+    <li id="ref-2"><span><a href="https://portal.fis.tum.de/en/publications/minimum-curvature-trajectory-planning-and-control-for-an-autonomo/">Minimum Curvature Trajectory Planning and Control for an Autonomous Race Car</a>. A. Heilmeier, A. Wischnewski, L. Hermansdorfer, et al. Vehicle System Dynamics 58(10), 2020.</span></li>
+    <li id="ref-3"><span><a href="https://www.ri.cmu.edu/publications/implementation-of-the-pure-pursuit-path-tracking-algorithm/">Implementation of the Pure Pursuit Path Tracking Algorithm</a>. R. C. Coulter. CMU-RI-TR-92-01, 1992.</span></li>
+    <li id="ref-4"><span><a href="https://arxiv.org/abs/2008.07971">Super-Human Performance in Gran Turismo Sport Using Deep Reinforcement Learning</a>. F. Fuchs, Y. Song, E. Kaufmann, D. Scaramuzza, P. Dürr. IEEE RA-L 2021.</span></li>
+    <li id="ref-5"><span><a href="https://www.nature.com/articles/s41586-021-04357-7">Outracing Champion Gran Turismo Drivers with Deep Reinforcement Learning</a>. P. R. Wurman, S. Barrett, K. Kawamoto, et al. Nature 602, 2022.</span></li>
+    <li id="ref-6"><span><a href="https://arxiv.org/abs/1812.03201">Residual Reinforcement Learning for Robot Control</a>. T. Johannink, S. Bahl, A. Nair, et al. ICRA 2019.</span></li>
+    <li id="ref-7"><span><a href="https://arxiv.org/abs/1812.06298">Residual Policy Learning</a>. T. Silver, K. Allen, J. Tenenbaum, L. Kaelbling. arXiv 2018.</span></li>
+    <li id="ref-8"><span><a href="https://arxiv.org/abs/2302.07035">Residual Policy Learning for Vehicle Control of Autonomous Racing Cars</a>. R. Trumpp, D. Hoornaert, M. Caccamo. IEEE IV 2023.</span></li>
+    <li id="ref-9"><span><a href="https://arxiv.org/abs/2505.07321">Drive Fast, Learn Faster: On-Board RL for High Performance Autonomous Racing</a>. B. Hildisch, E. Ghignone, N. Baumann, et al. RLJ 2025.</span></li>
+    <li id="ref-10"><span><a href="https://arxiv.org/abs/1801.01290">Soft Actor-Critic: Off-Policy Maximum Entropy Deep Reinforcement Learning with a Stochastic Actor</a>. T. Haarnoja, A. Zhou, P. Abbeel, S. Levine. ICML 2018.</span></li>
+    <li id="ref-11"><span><a href="https://arxiv.org/abs/1707.06347">Proximal Policy Optimization Algorithms</a>. J. Schulman, F. Wolski, P. Dhariwal, A. Radford, O. Klimov. arXiv 2017.</span></li>
+    <li id="ref-12"><span><a href="https://jmlr.org/papers/v22/20-1364.html">Stable-Baselines3: Reliable Reinforcement Learning Implementations</a>. A. Raffin, A. Hill, A. Gleave, et al. JMLR 2021.</span></li>
+    <li id="ref-13"><span><a href="https://arxiv.org/abs/1812.05506">A Predictive Safety Filter for Learning-Based Control of Constrained Nonlinear Dynamical Systems</a>. K. P. Wabersich, M. N. Zeilinger. Automatica 129, 2021.</span></li>
+    <li id="ref-14"><span><a href="https://arxiv.org/abs/1905.10691">Safe Reinforcement Learning with Nonlinear Dynamics via Model Predictive Shielding</a>. O. Bastani. ACC 2021.</span></li>
+    <li id="ref-15"><span><a href="https://arxiv.org/abs/1703.06907">Domain Randomization for Transferring Deep Neural Networks from Simulation to the Real World</a>. J. Tobin, R. Fong, A. Ray, et al. IROS 2017.</span></li>
+    <li id="ref-16"><span><a href="https://arxiv.org/abs/1710.06537">Sim-to-Real Transfer of Robotic Control with Dynamics Randomization</a>. X. B. Peng, M. Andrychowicz, W. Zaremba, P. Abbeel. ICRA 2018.</span></li>
+    <li id="ref-17"><span><a href="https://arxiv.org/abs/2010.11251">Learning Quadrupedal Locomotion over Challenging Terrain</a>. J. Lee, J. Hwangbo, L. Wellhausen, V. Koltun, M. Hutter. Science Robotics 2020.</span></li>
+    <li id="ref-18"><span><a href="https://arxiv.org/abs/1011.0686">A Reduction of Imitation Learning and Structured Prediction to No-Regret Online Learning</a>. S. Ross, G. Gordon, D. Bagnell. AISTATS 2011.</span></li>
+    <li id="ref-19"><span><a href="https://mediatum.ub.tum.de/node?id=1379638">CommonRoad: Composable Benchmarks for Motion Planning on Roads</a>. M. Althoff, M. Koschi, S. Manzinger. IEEE IV 2017.</span></li>
+    <li id="ref-20"><span><a href="https://arxiv.org/abs/2402.18558">Unifying F1TENTH Autonomous Racing: Survey, Methods and Benchmarks</a>. B. D. Evans, R. Trumpp, M. Caccamo, et al. arXiv 2024.</span></li>
+    <li id="ref-21"><span><a href="https://arxiv.org/abs/1803.03453">The Surprising Creativity of Digital Evolution</a>. J. Lehman, J. Clune, D. Misevic, et al. Artificial Life 26(2), 2020.</span></li>
+    <li id="ref-22"><span><a href="https://proceedings.neurips.cc/paper_files/paper/2022/file/3d719fee332caa23d5038b8a90e81796-Paper-Conference.pdf">Defining and Characterizing Reward Hacking</a>. J. Skalse, N. Howe, D. Krasheninnikov, D. Krueger. NeurIPS 2022.</span></li>
+    <li id="ref-23"><span>Seitenkräfte am rollenden Luftreifen. E. Fiala. VDI Zeitschrift 96, 1954.</span></li>
+    <li id="ref-24"><span><a href="https://shop.elsevier.com/books/tire-and-vehicle-dynamics/pacejka/978-0-08-097016-5">Tire and Vehicle Dynamics</a>. H. B. Pacejka. Butterworth-Heinemann, 3rd ed., 2012.</span></li>
+    <li id="ref-25"><span><a href="https://arxiv.org/abs/2211.07752">Robot Operating System 2: Design, Architecture, and Uses in the Wild</a>. S. Macenski, T. Foote, B. Gerkey, C. Lalancette, W. Woodall. Science Robotics 2022.</span></li>
+  </ol>
+</section>
+</main>
+</div>
+<footer><p>Shubham Vetal · <a href="https://github.com/svvetal">github.com/svvetal</a> · Results are from simulation. Videos play in real time.</p></footer>
+<script src="data.js"></script>
+<script src="charts.js"></script>
+<script>
+  const links = [...document.querySelectorAll(".toc a")];
+  const io = new IntersectionObserver((es) => es.forEach((e) => {
+    if (e.isIntersecting) links.forEach((a) => a.classList.toggle("on", a.hash === "#" + e.target.id));
+  }), { rootMargin: "-15% 0px -75% 0px" });
+  document.querySelectorAll("main section").forEach((s) => io.observe(s));
+</script>
+</body>
+</html>

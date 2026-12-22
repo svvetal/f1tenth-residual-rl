@@ -21,6 +21,7 @@ randomises friction and delay to measure what happens when the model is wrong.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 from f1tenth_gym.envs.dynamic_models import pid_accl, pid_steer, vehicle_dynamics_st
@@ -30,6 +31,7 @@ from scipy import ndimage
 from .controllers.pure_pursuit import PurePursuit, PurePursuitConfig
 from .sim import VEHICLE_PARAMS, VehicleState
 from .track import Track
+from .tyre_models import TyreModel, make_dynamics
 
 
 @dataclass
@@ -40,6 +42,7 @@ class SafetyFilterConfig:
     margin: float = 0.08  # m of extra clearance required around the footprint
     commit_steps: int = 1  # control steps the proposed command is held before the backup takes over
     backup_speed_scale: float = 0.85  # backup = Stage 1 Pure Pursuit at 85% of raceline speed
+    tyre: TyreModel | None = None  # tyres the prediction assumes; None = the gym's linear tyres (Stage 7)
 
 
 P = VEHICLE_PARAMS
@@ -67,6 +70,28 @@ def _rk4(x, steer_cmd, speed_cmd, dt, n, p):
     return x
 
 
+def make_rk4(dynamics):
+    """``_rk4`` for another njit-compiled dynamics function, e.g. ``tyre_models.make_dynamics(...)``."""
+
+    @njit(cache=False)
+    def dyn(x, u, p):
+        return dynamics(x, u, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11],
+                        p[12], p[13], p[14], p[15])
+
+    @njit(cache=False)
+    def rk4(x, steer_cmd, speed_cmd, dt, n, p):
+        for _ in range(n):
+            u = np.array([pid_steer(steer_cmd, x[2], p[11]), pid_accl(speed_cmd, x[3], p[13], p[15], p[14])])
+            k1 = dyn(x, u, p)
+            k2 = dyn(x + 0.5 * dt * k1, u, p)
+            k3 = dyn(x + 0.5 * dt * k2, u, p)
+            k4 = dyn(x + dt * k3, u, p)
+            x = x + dt / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+        return x
+
+    return rk4
+
+
 @njit(cache=True)
 def _clearance(x, y, yaw, corners, dist, ox, oy, res):
     """Smallest wall distance over the footprint's sample points (<= 0 means inside a wall)."""
@@ -85,6 +110,11 @@ def _clearance(x, y, yaw, corners, dist, ox, oy, res):
     return best
 
 
+@lru_cache(maxsize=8)
+def _tyre_rk4(tyre: TyreModel):
+    return make_rk4(make_dynamics(tyre))
+
+
 class SafetyFilter:
     def __init__(self, track: Track, cfg: SafetyFilterConfig | None = None, params: dict | None = None):
         self.cfg = cfg or SafetyFilterConfig()
@@ -92,6 +122,7 @@ class SafetyFilter:
         self.params = _PARAMS.copy() if params is None else np.array([params[k] for k in (
             "mu", "C_Sf", "C_Sr", "lf", "lr", "h", "m", "I", "s_min", "s_max", "sv_min", "sv_max", "v_switch",
             "a_max", "v_min", "v_max")])
+        self._rk4 = _rk4 if self.cfg.tyre is None else _tyre_rk4(self.cfg.tyre)
         occ = track.occupancy_grid()
         self._dist = (ndimage.distance_transform_edt(occ > 0) * track.spec.resolution).astype(np.float64)
         self._origin = track.spec.origin[:2]
@@ -144,7 +175,7 @@ class SafetyFilter:
             for j in range(n_sub):
                 # the gym delays every steering command by two physics steps
                 s_eff = prev_steer if j < 2 else steer
-                x = _rk4(x, float(s_eff), float(speed), c.physics_dt, 1, self.params)
+                x = self._rk4(x, float(s_eff), float(speed), c.physics_dt, 1, self.params)
                 worst = min(worst, _clearance(x[0], x[1], x[4], self._pts, self._dist, ox, oy, self._res))
             prev_steer = steer
             if traj is not None:

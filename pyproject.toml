@@ -18,6 +18,7 @@ dependencies = [
     "quadprog>=0.1.11",
     "cvxpy>=1.4",
     "osqp>=0.6.3",
+    "opencv-python>=4.8",
     "pandas>=2.0",
     "matplotlib>=3.7",
 ]

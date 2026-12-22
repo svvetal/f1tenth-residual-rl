@@ -29,6 +29,7 @@ from f1tenth_rl.rl.env import DR_RANGES, EnvConfig, RacingEnv
 from f1tenth_rl.rl.features import FeatureConfig
 from f1tenth_rl.sim import Conditions
 from f1tenth_rl.track import REPO_ROOT
+from f1tenth_rl.tyre_models import GRIP_EVAL, GRIP_TRAIN, TyreModel, use_tyre_model
 
 # Checkpoint selection for randomised runs also looks at one mid-range perturbed setting, so
 # "best" is not just the fastest policy at nominal conditions. Deliberately different from the
@@ -37,9 +38,11 @@ EVAL_CONDITIONS = [("nominal", Conditions()),
                    ("perturbed", Conditions(mu_scale=0.75, delay_steps=1, scan_noise=0.02, odom_noise=0.1))]
 
 
-def make_env_fn(cfg: EnvConfig, seed: int):
+def make_env_fn(cfg: EnvConfig, seed: int, tyre: TyreModel | None = None):
     def _f():
         warnings.filterwarnings("ignore")
+        if tyre is not None:
+            use_tyre_model(tyre)
         return RacingEnv(cfg, seed=seed)
     return _f
 
@@ -69,16 +72,20 @@ def main():
                    "several runs share one machine)")
     p.add_argument("--speed-residual", choices=["add", "scale"], default="add",
                    help="residual speed: base + 2 m/s * a, or base * exp(0.45 a) (0.64x to 1.57x)")
+    p.add_argument("--grip-limited", action="store_true",
+                   help="Stage 7: train and select checkpoints on saturating Fiala tyres (GRIP_TRAIN, needs 4 envs)")
     p.add_argument("--max-steps", type=int, default=1000, help="control steps per episode")
     args = p.parse_args()
 
     n_envs = args.n_envs or (4 if args.algo == "sac" else 8)
+    if args.grip_limited and n_envs != len(GRIP_TRAIN):
+        p.error(f"--grip-limited runs one tyre per worker: use --n-envs {len(GRIP_TRAIN)}")
     if args.privileged and args.algo != "sac":
         p.error("--privileged teachers are SAC only (the student is distilled by scripts/distill_student.py)")
     base_tag = "_tunedbase" if (args.mode == "residual" and args.base == "pp_tuned") else ""
     sf_tag = "_filter" if args.safety_filter else ""
     dr_tag = ("_dr" if args.randomize else "") + (f"_h{args.history}" if args.history > 1 else "") + \
-        ("_priv" if args.privileged else "") + ("_scale" if args.speed_residual == "scale" else "")
+        ("_priv" if args.privileged else "") + ("_scale" if args.speed_residual == "scale" else "") + ("_grip" if args.grip_limited else "")
     name = args.name or f"{args.algo}_{args.mode}{base_tag}{sf_tag}{dr_tag}_s{args.seed}"
     run_dir = args.out / name
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -90,9 +97,13 @@ def main():
     (run_dir / "config.json").write_text(json.dumps(
         {"algo": args.algo, "mode": args.mode, "name": name, "args": {k: str(v) for k, v in vars(args).items()},
          "features": dataclasses.asdict(fcfg), "safety_filter": args.safety_filter,
-         "randomize": cfg.randomize, "reward": dataclasses.asdict(cfg.reward)}, indent=2))
+         "randomize": cfg.randomize, "tyres": [dataclasses.asdict(t) for t in GRIP_TRAIN] if args.grip_limited else None,
+         "reward": dataclasses.asdict(cfg.reward)}, indent=2))
 
-    fns = [make_env_fn(cfg, args.seed * 1000 + i) for i in range(n_envs)]
+    tyres = GRIP_TRAIN if args.grip_limited else [None] * n_envs
+    fns = [make_env_fn(cfg, args.seed * 1000 + i, tyres[i]) for i in range(n_envs)]
+    if args.grip_limited:
+        use_tyre_model(GRIP_EVAL)  # this process only runs the checkpoint evaluation
     vec = SubprocVecEnv(fns) if n_envs > 1 else DummyVecEnv(fns)
     vec = VecMonitor(vec, str(run_dir / "monitor"), info_keywords=("track",))
 

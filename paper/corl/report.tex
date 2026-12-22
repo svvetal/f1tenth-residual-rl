@@ -1,0 +1,480 @@
+\documentclass{article}
+\usepackage[preprint]{corl_2025}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,graphicx,booktabs,multirow,xcolor,microtype,tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\definecolor{cred}{HTML}{C41230}
+\definecolor{cteal}{HTML}{0C7F8E}
+\hypersetup{colorlinks=true,linkcolor=cred!70!black,citecolor=cred!70!black,urlcolor=cred!70!black}
+
+\makeatletter\providecommand{\@notice}{}\makeatother
+\newcommand{\best}[1]{\textbf{#1}}
+\setlength{\textfloatsep}{12pt plus 2pt minus 2pt}
+
+\title{Residual Reinforcement Learning for Racing\\with a Safety Filter and Tyres That Lose Grip}
+
+\author{
+  Shubham Vetal\\
+  Master of Science in Robotic Systems Development (MRSD)\\
+  The Robotics Institute, Carnegie Mellon University
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A classical racing controller is reliable but leaves speed unused, while a policy learned from nothing is hard to train and
+hard to trust. We study the middle ground for a 1:10-scale F1TENTH car in simulation: a Soft Actor-Critic (SAC) policy that
+learns bounded corrections to a Pure Pursuit tracker, with a predictive safety filter behind it. On four benchmark tracks
+the policy laps 16.2\% faster than Pure Pursuit and 4.2\% faster than a version grid-searched for speed. The filter removed
+every crash on those tracks, in 440 laps by 11 controllers, for 0.1--4\% extra lap time. We then show that part of the
+speed was not real. The simulator's tyres never saturate, the policy spends 29\% of a lap above the nominal friction
+limit, and with tyres that do saturate it finishes 0 of 320 laps. Retraining on several saturating tyres raises this to
+306 of 320 (95.6\%, 95\% interval 92.8--97.4) on tyre limits not used in training, 6.0\% faster than Pure Pursuit retuned for
+the same tyres, which remains the more reliable of the two (160 of 160). We also report which forms of adaptation handle delay, low
+grip and actuator faults, and where all of them fail.
+\end{abstract}
+
+\keywords{Residual reinforcement learning, autonomous racing, safety filter, domain randomisation, reward hacking}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig_teaser.pdf}
+  \caption{One lap from the same standing start on tyres that saturate at 1.6\,g and lose force when they slide. Pure
+  Pursuit retuned for these tyres is safe but slow. A policy trained on the simulator's own tyres crashes a tenth of the
+  way round. The same method trained on grip-limited tyres finishes 2.1\,s ahead.}
+  \label{fig:teaser}
+\end{figure}
+
+%=====================================================================
+\section{Introduction}
+%=====================================================================
+Classical racing stacks plan a raceline offline~\cite{heilmeier2020minimum} and track it with a controller such as Pure
+Pursuit~\cite{coulter1992pure}. The result is dependable and easy to inspect. It is also conservative, because the plan is
+built on a simplified model and the tracker knows nothing about tyre slip, actuator lag or how much track is left.
+Reinforcement learning (RL) has reached and passed expert level in racing
+games~\cite{fuchs2021superhuman,wurman2022outracing}, but learning to drive from nothing takes many samples and gives no
+protection against a crash.
+
+Residual RL~\cite{johannink2019residual,silver2018residual} keeps the classical controller and learns only a correction to it.
+It has been applied to F1TENTH racing in simulation~\cite{trumpp2023residual} and on board a real
+car~\cite{hildisch2025drive}. We build a complete residual racing stack around this idea and use it to ask four questions:
+how much a residual adds over a \emph{fairly tuned} classical controller; whether a model-based filter can make it safe;
+what makes it robust to conditions it was not trained on; and how much of the measured gain is physically plausible.
+
+\textbf{Contributions.}
+(1)~A controlled comparison of residual SAC and PPO, end-to-end PPO, model predictive control and a grid-tuned Pure Pursuit from identical
+starts, in which tuning the baseline removes about three quarters of the apparent gain (Section~\ref{sec:pace}).
+(2)~A predictive safety filter that removed every crash on the training tracks, with evidence that training with the filter switched on
+teaches policies to depend on it (Section~\ref{sec:safety}).
+(3)~A robustness study over delay, grip, noise, unseen tracks and actuator faults
+(Sections~\ref{sec:robust}--\ref{sec:transfer}).
+(4)~The diagnosis of a simulator exploit through lateral acceleration, and a repair by training on tyres that saturate
+(Section~\ref{sec:grip}).
+Code, trained policies, per-lap logs and videos are at \url{https://github.com/svvetal/f1tenth-residual-rl}.
+
+%=====================================================================
+\section{Related Work}
+%=====================================================================
+\textbf{Autonomous racing.} F1TENTH~\cite{okelly2020f1tenth} is a 1:10-scale platform with a widely used simulator.
+\citet{evans2024unifying} benchmark classical and learned methods on common maps and find raceline optimisation with tracking
+a strong baseline. We use their tracks. Deep RL has beaten expert players in Gran
+Turismo~\cite{fuchs2021superhuman,wurman2022outracing}, with policies that output the full command.
+
+\textbf{Residual learning.} \citet{johannink2019residual} and \citet{silver2018residual} add a learned policy to a fixed
+controller. \citet{trumpp2023residual} show that a residual improves lap times of a path-following controller for simulated F1TENTH cars, and
+\citet{hildisch2025drive} train a residual SAC policy on the vehicle itself. We add a baseline tuned for speed, a safety filter and a test of physical plausibility.
+
+\textbf{Safety.} Predictive safety filters~\cite{wabersich2021predictive} and model predictive
+shielding~\cite{bastani2021safe} let a learned controller act only while a known-safe backup remains available. Ours is the
+backup-policy form, without a formal guarantee.
+
+\textbf{Robustness and exploits.} Domain randomisation~\cite{tobin2017domain,peng2018sim} trains over many simulated
+systems, and privileged teachers can be distilled into students that see only sensor history~\cite{lee2020learning}.
+Optimisers also find and use simulator errors~\cite{lehman2020surprising}, a case of the wider problem of reward
+hacking~\cite{skalse2022defining}. We document one such case in a common racing simulator.
+
+%=====================================================================
+\section{Method}
+%=====================================================================
+\begin{figure}[t]
+  \centering
+  \resizebox{\linewidth}{!}{%
+  \begin{tikzpicture}[font=\footnotesize,>={Stealth[length=4pt]},
+    b/.style={draw=black!45,align=center,minimum height=10mm,inner xsep=5pt,line width=.5pt},
+    net/.style={b,fill=cred!8,draw=cred},safe/.style={b,fill=cteal!9,draw=cteal},phy/.style={b,fill=black!5}]
+    \node[b,minimum width=25mm] (rl) {raceline\\[-1pt]\scriptsize minimum curvature};
+    \node[b,right=8mm of rl,minimum width=25mm] (pp) {Pure Pursuit};
+    \node[net,below=8mm of pp,minimum width=25mm] (pi) {residual policy $\pi$\\[-1pt]\scriptsize $2\times256$ units};
+    \node[circle,draw=black!45,inner sep=1.5pt,right=16mm of pp,yshift=-9mm] (sum) {$+$};
+    \node[safe,right=8mm of sum,minimum width=38mm] (f) {safety filter\\[-1pt]\scriptsize roll out 1.5\,s; else send backup};
+    \node[phy,right=10mm of f,minimum width=22mm] (car) {car\\[-1pt]\scriptsize 100\,Hz dynamics};
+    \draw[->] (rl)--(pp);
+    \draw[->] (pp)-|node[pos=.25,above]{$u_{\text{PP}}$}(sum);
+    \draw[->,cred] (pi)-|node[pos=.25,below,black]{$\Delta u$}(sum);
+    \draw[->] (sum)--(f); \draw[->,cteal] (f)--node[above,black]{$u$}(car);
+    \draw[->] (car.south)--++(0,-13mm)-|node[pos=.25,below]{LiDAR, speed, yaw rate, slip, steering angle: 25 times a second}(pi.south);
+    \draw[->] ($(pi.south)+(0,-4.2mm)$)-|($(pp.south west)+(-4mm,3mm)$)--($(pp.south west)+(0,3mm)$);
+  \end{tikzpicture}}
+  \caption{One control step. The policy sees the same situation as Pure Pursuit, plus the LiDAR scan, and adds a bounded
+  correction. A policy that outputs zero is exactly Pure Pursuit.}
+  \label{fig:method}
+\end{figure}
+
+\textbf{Simulator.} We use the F1TENTH gym~\cite{okelly2020f1tenth}, whose car follows the CommonRoad single-track
+model~\cite{althoff2017commonroad}, integrated at 100\,Hz. Our wrapper runs control at 25\,Hz and adds random standing starts, lap timing and a
+check of the car's footprint against the map.
+
+\textbf{Base controller.} A minimum-curvature raceline~\cite{heilmeier2020minimum} with a speed profile for friction
+$\mu=0.9$, capped at 8\,m/s, is tracked by Pure Pursuit. This gives a command $u_{\text{PP}}=(\delta_{\text{PP}},v_{\text{PP}})$.
+
+\textbf{Residual policy.} The policy outputs $a\in[-1,1]^2$ and the command becomes
+\begin{equation}
+  \delta = \delta_{\text{PP}} + 0.10\,a_1\ \text{rad}, \qquad
+  v = v_{\text{PP}} + 2\,a_2\ \text{m/s} \quad\text{or}\quad v = v_{\text{PP}}\,e^{0.45 a_2}.
+  \label{eq:residual}
+\end{equation}
+The second form scales speed by 0.64 to 1.57 and is used where the policy must be able to slow down a lot, for low grip.
+The observation has 80 numbers: 54 LiDAR sectors (the nearest return in each), speed, yaw rate, slip and steering angle,
+lateral and heading error, raceline curvature and speed at eight points up to 10\,m ahead, the base command and the previous command.
+
+\textbf{Reward.} With $\Delta s_t$ the progress along the centerline in one step of length $\Delta t$,
+\begin{equation}
+  r_t = \frac{\Delta s_t}{(8\,\text{m/s})\,\Delta t} - 0.05\,\lVert a_t\rVert^2 - 0.05\,\lVert a_t-a_{t-1}\rVert^2
+        - 10\cdot\mathbf{1}[\text{crash}].
+  \label{eq:reward}
+\end{equation}
+Policies trained with the safety filter also pay 0.3 for each step it takes over, and end-to-end policies do not pay the second term.
+With a discount of 0.99, most of the price of a crash is the driving that no longer happens, not the fine of 10.
+Appendix~\ref{app:reward} works through each term.
+
+\textbf{Training.} An episode is up to 40\,s from a random standing start on a random track. Residual
+SAC~\cite{haarnoja2018sac} trains for 0.5\,M driving steps, residual PPO~\cite{schulman2017ppo} for 2\,M, and an end-to-end PPO
+reference, which outputs the full command and sees no raceline, for 5\,M. All use
+Stable-Baselines3~\cite{raffin2021sb3}. Every 25,000 steps the policy drives timed laps on each track, with a crash scored as twice the Pure
+Pursuit lap time, and we keep the best checkpoint.
+
+\textbf{Safety filter.} At each step the filter simulates the proposed command for one step, followed by a backup (Pure
+Pursuit at 85\% speed) for the rest of 1.5\,s, using the simulator's own model including its actuator loops. If the footprint
+stays 8\,cm clear of every wall, the command is sent. Otherwise the backup command is sent. A check takes about 3\,ms.
+
+\textbf{Adaptation.} For robustness, each training reset draws friction (0.6 to 1.1 of nominal), extra actuation delay (0 to
+80\,ms), LiDAR noise and odometry noise. We compare a memoryless policy, one that sees its last four frames, recurrent PPO, and a teacher
+that is told the true conditions and distilled into a GRU student with DAgger~\cite{ross2011dagger}.
+
+\textbf{Evaluation protocol.} Every controller drives from the same random starts, 10 laps per track in the main
+comparison and 5 per track and condition in the robustness tests. Lap times are averaged over finished laps, per track and then over
+tracks, relative to Pure Pursuit. Intervals on completion are 95\% Wilson intervals over laps; laps by one policy are not
+independent training runs, so they do not capture seed variation. The number of training seeds is given with each result.
+
+%=====================================================================
+\section{Results}
+%=====================================================================
+\subsection{A residual beats a tuned classical controller, by less than it first seems}
+\label{sec:pace}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig_pace.pdf}
+  \caption{(a) Lap time relative to Pure Pursuit on four tracks. Tuning Pure Pursuit closes most of the gap. Residual rows
+  average two seeds. (b) Checkpoint score during training, smoothed over three evaluations; thin lines are seeds.}
+  \label{fig:pace}
+\end{figure}
+
+Pure Pursuit with the benchmark speed profile is deliberately cautious, so any policy that drives faster beats it. We
+therefore grid-searched its two speed settings and use the fastest crash-free one as the real opponent. It takes 0.874 of the
+original lap time. Residual SAC reaches 0.838, 16.2\% faster than Pure Pursuit and 4.2\% faster than the tuned version, on both seeds
+(Fig.~\ref{fig:pace}a). A linear time-varying MPC on the same raceline gains only 0.9\%.
+
+Starting from a working controller also makes learning cheaper (Fig.~\ref{fig:pace}b). End-to-end PPO used ten times the samples of
+residual SAC, was slower than tuned Pure Pursuit and crashed in 4 of 40 laps. All curves swing widely late in training, which is why we
+select checkpoints by timed laps.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig_inside.pdf}
+  \caption{What the residual SAC policy adds during one 23.96\,s lap of Monaco (MCO). The policy mostly carries more speed through
+  corners and steers slightly further to hold the line. The classical command is still visible underneath.}
+  \label{fig:inside}
+\end{figure}
+
+\subsection{The filter removes crashes, unless the policy has learned to need it}
+\label{sec:safety}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig_safety.pdf}
+  \caption{Safety filter on the training tracks, nominal conditions. (a) Crash rate with and without the filter. (b) Extra lap
+  time on starts finished both ways.}
+  \label{fig:safety}
+\end{figure}
+
+With the filter, 11 controllers completed 440 laps without a crash (95\% interval for the crash rate 0--0.9\%), including a Pure Pursuit tuned to be
+reckless that crashes in every lap by itself (Fig.~\ref{fig:safety}). The fastest crash-free combination is a residual on tuned Pure
+Pursuit plus the filter, at 0.829 with two seeds.
+
+We also trained with the filter always active. Those policies crash in 56 of 80 laps once it is removed, against 13 of 80 for
+the same method trained without it, although training charged them for each intervention. They learned to use the filter as part of
+the controller. We therefore train without the filter and add it afterwards.
+
+\subsection{Memory handles delay; nothing handles everything}
+\label{sec:robust}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig_robust.pdf}
+  \caption{Laps finished [\%] when the car changes, without the filter. 20 laps per policy and condition. Combined: 70\% grip, 80\,ms delay and sensor
+  noise. Asterisks mark conditions outside the training range. The last five policies were trained with randomised conditions.}
+  \label{fig:robust}
+\end{figure}
+
+Randomised training raises completion at 80\,ms extra delay from 0\% to 65\%, and four frames of history raise it to 98\% on average over three seeds
+(Fig.~\ref{fig:robust}). A short history reveals the delay, because the policy can compare what it asked for with what the car
+did. The GRU student matches its teacher's nominal lap time (0.819) without being told the conditions, and finishes every
+lap at 80\% grip. Low grip with delay remains unsolved: the best result is 60\%, from recurrent PPO with one seed.
+
+\subsection{Unseen tracks and faults}
+\label{sec:transfer}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig_transfer.pdf}
+  \caption{(a) Four longer tracks never used for training or tuning. Labels give laps finished. (b) Faults that
+  were never randomised: a 3$^\circ$ steering offset, a motor that reaches 110\% of the commanded speed, and 30\% payload with 80\% grip and a 1$^\circ$ offset. 20 laps per policy.}
+  \label{fig:transfer}
+\end{figure}
+
+On Budapest, Hockenheim, Monza and Oschersleben, residual SAC keeps an 8\% advantage over Pure Pursuit and finishes 36 of 40 laps,
+or all 40 with the filter (Fig.~\ref{fig:transfer}a). The filter also handles actuator faults well: a motor that runs 10\% fast crashes tuned
+Pure Pursuit on every lap, and with the filter it finishes all 20 (Fig.~\ref{fig:transfer}b).
+
+The filter is only as good as its model. When grip falls to 80\% on the unseen tracks and it still plans with nominal grip, it can
+\emph{lower} completion, for instance from 29 to 19 of 40 laps for residual SAC, because the backup manoeuvre it relies on is
+no longer possible (Appendix~\ref{app:tables}).
+
+\subsection{The simulator was too kind}
+\label{sec:grip}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig_tyres.pdf}
+  \caption{(a) The gym's front tyre and the saturating tyres we substitute; they agree at small slip. (b) Share of a lap spent above a given
+  lateral acceleration on the gym's tyres, one lap per track. Policies trained on these tyres corner beyond what the nominal friction allows.}
+  \label{fig:tyres}
+\end{figure}
+
+\textbf{Diagnosis.} The gym's single-track model uses linear tyres: lateral force grows with slip angle without limit
+(Fig.~\ref{fig:tyres}a). With its friction coefficient of 1.05, a real tyre would hold about 1\,g. Residual SAC spends 29\% of a lap
+above that value and reaches 2.3--2.6\,g at its peak. Its 95th percentile is 1.8--2.2\,g, against 1.0--1.1\,g for Pure Pursuit
+(Fig.~\ref{fig:tyres}b). The reward never showed a problem. The policy was fast because the simulator let it be.
+
+\textbf{Test.} We replaced the tyres with a Fiala brush model~\cite{fiala1954seitenkraefte,pacejka2012tire} that has the same
+stiffness at small slip and a ceiling of 2.1, 1.6 or 1.3\,g, plus a 1.6\,g version that loses 20\% of its force when sliding and shares grip between
+cornering and braking. Both residual SAC policies crashed on all 320 laps. Randomised friction does not help, since a scaled linear tyre is still
+linear. Telling the safety filter about the ceiling helps only partly (81 of 320), because the policy drives into states from which no backup can recover.
+
+\begin{table}[t]
+  \centering
+  \caption{Tyres with a grip limit. Laps finished on four tyre models, and lap time of finished laps relative to Pure Pursuit on the gym's
+  tyres, averaged over the four. Learned rows pool two training seeds.}
+  \label{tab:grip}
+  \small
+  \setlength{\tabcolsep}{4.5pt}
+  \begin{tabular}{lccccrcc}
+    \toprule
+    Controller & 2.1\,g & 1.6\,g & 1.3\,g & 1.6\,g, slides & All & 95\% interval & Lap time\\
+    \midrule
+    Pure Pursuit & 40/40 & 28/40 & 14/40 & 28/40 & 110/160 & 61--75\% & 1.015\\
+    Pure Pursuit, retuned & 40/40 & 40/40 & 40/40 & 40/40 & \best{160/160} & 98--100\% & 1.107\\
+    Residual SAC & 0/80 & 0/80 & 0/80 & 0/80 & 0/320 & 0--1\% & --\\
+    \quad + grip-aware filter & 23/80 & 16/80 & 6/80 & 36/80 & 81/320 & 21--30\% & --\\
+    Residual SAC, grip-limited & 80/80 & 80/80 & 67/80 & 79/80 & 306/320 & 93--97\% & \best{1.041}\\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig_grip.pdf}
+  \caption{(a) Laps finished as the tyres become more realistic. (b) Pace of the controllers that finish. The retrained policy sits between
+  the original Pure Pursuit, which is faster but unreliable, and the retuned one, which is reliable but slow.}
+  \label{fig:grip}
+\end{figure}
+
+\textbf{Repair.} We trained the same method again with a different saturating tyre in each of four parallel simulators, and
+retuned Pure Pursuit on the same four tyres. Both were then tested on tyres with other ceilings. The new policies finish 306
+of 320 laps and are 6.0\% faster than the retuned Pure Pursuit, on both seeds (Table~\ref{tab:grip}, Fig.~\ref{fig:grip}). They rarely exceed the limit: on the gym's own tyres they spend 3\% of a lap above 1.05\,g.
+
+This is a trade rather than a clean win. Retuned Pure Pursuit finishes all 160 laps, while 13 of the policy's 14 crashes occur at the lowest ceiling, and
+12 of those on one track (GBR). On the gym's tyres the new policy laps at 1.035, against 0.838 for the old one. That difference
+is the pace that existed only in the simulator.
+
+\subsection{Running in ROS 2}
+The controllers also run as a ROS~2~\cite{macenski2022ros2} node that reads LiDAR and odometry and publishes drive commands at 25\,Hz, in the
+official F1TENTH simulator with wall-clock time. All 33 recorded laps finished. For residual SAC the mean lap time on each track is within 0.05\,s of our
+training simulator. The safety filter costs 0.7\,s more in ROS on the one lap recorded, because its computation runs inside the real-time loop.
+
+%=====================================================================
+\section{Limitations and Future Work}
+%=====================================================================
+\textbf{Simulation only.} No policy has driven a physical car. The Fiala tyre is a better model, not a measured one, and the pace results on the gym's tyres
+(Sections~\ref{sec:pace}--\ref{sec:transfer}) should be read as comparisons within that simulator.
+
+\textbf{Few seeds.} Each method has one to three training seeds. We report all of them.
+
+\textbf{Same tracks.} The grip-limited runs train and test on the same four tracks with different tyres. They have not been tested on the
+unseen tracks.
+
+\textbf{Next steps.} Fit the tyre model to data from a real car and repeat the grip experiment around it; combine grip-limited tyres with randomised delay, which
+were studied separately; give the filter an online estimate of grip, since its failures come from assuming too much of it; and
+add a penalty for exceeding a physical acceleration limit, so that the exploit is caught during training.
+
+%=====================================================================
+\section{Conclusion}
+%=====================================================================
+A learned correction on top of Pure Pursuit is faster than a well-tuned Pure Pursuit, a model-based filter can remove its
+crashes when the model is right, and a short memory handles delay. The result that changed our view was the tyre test. A policy
+that looked 16\% faster could not finish a lap once the tyres had a limit, and nothing in its reward or learning curve said so. Checking a learned behaviour
+against a simple physical bound takes one lap and would have caught this at the start. Training on tyres that respect the bound fixed most of it.
+
+\acknowledgments{The simulator is the open-source F1TENTH gym, and the maps come from the benchmark of \citet{evans2024unifying}.}
+
+\bibliographystyle{corlabbrvnat}
+\bibliography{references}
+
+\clearpage
+\appendix
+\section{Additional Tables}
+\label{app:tables}
+
+\begin{table}[h]
+  \centering
+  \caption{Lap times in seconds on the gym's tyres (finished laps), mean relative lap time and crashes, 10 laps per track and seed.}
+  \label{tab:pace}
+  \small
+  \begin{tabular}{lcccccrc}
+    \toprule
+    Controller & Seeds & AUT & ESP & GBR & MCO & Relative & Crashes\\
+    \midrule
+    Pure Pursuit & -- & 17.12 & 36.74 & 31.94 & 28.86 & 1.000 & 0/40\\
+    LTV-MPC & -- & 17.03 & 36.51 & 31.52 & 28.53 & 0.991 & 0/40\\
+    End-to-end PPO & 1 & 14.76 & 34.60 & 30.15 & 26.66 & 0.918 & 4/40\\
+    Tuned Pure Pursuit & -- & 14.38 & 32.74 & 28.30 & 25.38 & 0.874 & 0/40\\
+    Residual PPO & 2 & 14.21 & 32.30 & 27.81 & 24.93 & 0.861 & 2/80\\
+    Residual SAC & 2 & 13.78 & 31.68 & 27.22 & 23.99 & 0.838 & 2/80\\
+    Residual SAC, tuned base + filter & 2 & \best{13.44} & \best{31.56} & \best{27.00} & \best{23.89} & \best{0.829} & 0/80\\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[h]
+  \centering
+  \caption{Unseen tracks: laps finished and relative lap time. Low grip is 80\% grip with 40\,ms extra delay. The filter always plans with
+  nominal grip.}
+  \label{tab:unseen}
+  \small
+  \begin{tabular}{lcccccccc}
+    \toprule
+    & \multicolumn{4}{c}{Nominal} & \multicolumn{4}{c}{Low grip and delay}\\
+    \cmidrule(lr){2-5}\cmidrule(lr){6-9}
+    Controller & \multicolumn{2}{c}{no filter} & \multicolumn{2}{c}{filter} & \multicolumn{2}{c}{no filter} & \multicolumn{2}{c}{filter}\\
+    \midrule
+    Pure Pursuit & 13/20 & 1.000 & 20/20 & 1.002 & 8/20 & 1.016 & 10/20 & 1.022\\
+    Tuned Pure Pursuit & 10/20 & 0.944 & 19/20 & 0.948 & 5/20 & 0.987 & 5/20 & 0.990\\
+    End-to-end PPO & 19/20 & 0.969 & 20/20 & 0.985 & 2/20 & 1.108 & 0/20 & --\\
+    Residual SAC (2 seeds) & 36/40 & 0.917 & 40/40 & 0.928 & 29/40 & 0.931 & 19/40 & 0.957\\
+    + randomisation, history (3 seeds) & 52/60 & 0.953 & 56/60 & 0.963 & 51/60 & 0.957 & 50/60 & 0.978\\
+    GRU student & \best{20/20} & \best{0.902} & 20/20 & \best{0.918} & \best{20/20} & \best{0.918} & 11/20 & 0.945\\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[h]
+  \centering
+  \caption{Lateral acceleration in g, one lap on each training track: range over tracks of the 95th percentile and peak, and mean share of the
+  lap above the nominal friction limit. Computed from the simulator's tyre forces.}
+  \label{tab:lateral}
+  \small
+  \begin{tabular}{llccc}
+    \toprule
+    Controller & Tyres & 95th percentile & Peak & Above 1.05\,g\\
+    \midrule
+    Pure Pursuit & gym & 1.0--1.1 & 1.2--1.8 & 5\%\\
+    Tuned Pure Pursuit & gym & 1.6--1.8 & 2.9--3.8 & 23\%\\
+    Residual SAC & gym & 1.8--2.2 & 2.3--2.6 & 29\%\\
+    Residual SAC, tuned base + filter & gym & 1.7--2.1 & 2.8--3.2 & 28\%\\
+    Residual SAC, grip-limited & gym & 0.9--1.0 & 1.3--1.6 & 3\%\\
+    Residual SAC, grip-limited & 1.6\,g, slides & 0.8--0.9 & 1.2--1.4 & 2\%\\
+    Pure Pursuit, retuned & 1.6\,g, slides & 0.8--0.9 & 1.0--1.2 & 0.2\%\\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[h]
+  \centering
+  \caption{Training settings.}
+  \label{tab:hyper}
+  \footnotesize
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular}{lcc@{\hskip 10pt}ll}
+    \toprule
+    & SAC & PPO & \multicolumn{2}{l}{Environment}\\
+    \midrule
+    Learning rate & $3\times10^{-4}$ & $3\times10^{-4}$ & Control rate & 25\,Hz (physics 100\,Hz)\\
+    Discount $\gamma$ & 0.99 & 0.99 & Episode & 40\,s, random track and start\\
+    Hidden layers & $2\times256$ & $2\times256$ & Tracks & AUT 95\,m, ESP 237\,m,\\
+    Batch size & 256 & 512 & & GBR 202\,m, MCO 179\,m\\
+    Replay buffer / rollout & 500,000 & 1,024 per env & Friction range & 0.6--1.1 of nominal\\
+    Target smoothing $\tau$ & 0.005 & -- & Extra delay range & 0--80\,ms\\
+    Entropy coefficient & automatic & 0 & LiDAR noise & up to 5\,cm\\
+    GAE $\lambda$, clip & -- & 0.95, 0.2 & Training tyre ceilings & 1.1, 1.4, 1.7 $\times\mu$, and\\
+    Parallel envs & 3 (4 with tyres) & 3 & & 1.4 with 80\% sliding force\\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{What the reward pays for}
+\label{app:reward}
+\textbf{Progress.} At the speed cap the car covers $8\times0.04=0.32$\,m in a step, so the first term of Eq.~\eqref{eq:reward} is the speed
+along the track divided by 8\,m/s. Summed over a lap of length $L$ it is always $L/0.32$, however long the lap takes. The pressure to be
+fast comes from collecting those points in fewer steps.
+
+\textbf{Discount and crashes.} With $\gamma=0.99$, a steady reward $\bar r$ is worth $V=\bar r/(1-\gamma)=100\,\bar r$. On the training tracks the
+discounted reward that followed each step of residual SAC averaged 86 points. A crash therefore costs about $10+V\approx96$ points, and about 90\% of that is
+lost driving. A riskier line that gains $\Delta G$ is worth taking when the crash probability it adds is below
+\begin{equation}
+  p < \frac{\Delta G}{10+V}.
+\end{equation}
+Going 1\,m/s faster for one second gains 3.1 points, which pays off below about 3\% added risk. A larger fine lowers this threshold but never brings it
+to zero, which is the case for a filter outside the reward.
+
+\textbf{Correction size and change.} Both costs are quadratic, so half a correction costs a quarter of a full one. A full speed correction (2\,m/s) costs 0.05 per
+step and earns up to 0.25 if the car can use it. If it cannot, the cheapest action is zero, which is Pure Pursuit. Spreading a change over $n$ equal steps
+divides its cost by $n$.
+
+\textbf{Side effects.} Being corrected by the filter on every step costs at most $0.3/(1-\gamma)=30$ points, a third of a crash, so a policy trained with the filter
+has reason to lean on it. No term mentions tyre forces, so cornering at 2\,g cost nothing.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics{figures/fig_reward.pdf}
+  \caption{Reward per step on one lap of Monaco, averaged over 0.2\,s. The policy earns more in the corners and pays a small, steady cost.}
+  \label{fig:reward}
+\end{figure}
+
+\begin{table}[h]
+  \centering
+  \caption{Points in one 40\,s episode, averaged over the four training tracks. No episode crashed.}
+  \label{tab:reward}
+  \small
+  \begin{tabular}{lcccc}
+    \toprule
+    Controller & Progress & Correction size & Change & Total\\
+    \midrule
+    Pure Pursuit (zero correction) & 776.9 & 0 & 0 & 776.9\\
+    Residual SAC & 925.9 & $-57.9$ & $-4.8$ & 863.2\\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\end{document}

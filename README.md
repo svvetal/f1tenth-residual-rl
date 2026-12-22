@@ -1,418 +1,194 @@
-# F1TENTH Residual RL
+# Residual RL for F1TENTH racing
 
-Safe, adaptive residual reinforcement learning for 1:10-scale autonomous racing, in simulation.
-The project learns SAC and PPO policies that add small corrections on top of a classical
-raceline tracker, then tests how well they hold up under conditions they never trained on.
+A Soft Actor-Critic policy that corrects a classical racing controller, a predictive safety filter that keeps it off the walls, and a test of what happens when the simulator's tyres become realistic.
 
-**Status:** Stages 1 to 5 are done: classical baselines, residual SAC/PPO, a predictive
-safety filter, domain randomisation, and stress tests on unseen tracks and actuator faults.
-**Read the [tyre-model limitation](#important-limitation-the-simulators-tyres-never-run-out-of-grip)
-before quoting any speed-up**: the simulator's tyres never saturate, and the learned policies
-exploit that. Stage 6 is the [report](paper/report.pdf). The policies also run in the official F1TENTH [ROS 2 simulator](#ros-2-deployment-the-policies-run-unchanged-in-f1tenth_gym_ros).
+**[Project page with videos](https://svvetal.github.io/f1tenth-residual-rl/)** · **[Report (PDF)](paper/corl/report.pdf)** · **[Every experiment in detail](docs/EXPERIMENTS.md)**
 
-**Report:** [paper/report.pdf](paper/report.pdf) (4 pages, all stages and the tyre limitation).
+![Three controllers on tyres with a grip limit: the policy trained on unlimited grip crashes, the grip-limited policy finishes ahead of retuned Pure Pursuit](docs/img/grip.gif)
 
-![Ghost race on GBR](results/figures/race_gbr.gif)
+*Same start, tyres limited to about 1.6 g. Amber was trained on the standard simulator and crashes. Red was trained with a grip limit and finishes 2.1 s ahead of Pure Pursuit retuned for these tyres. Shown at 2x speed.*
 
-![Racelines](results/racelines.png)
+## Results at a glance
 
-## Stage 1 results: classical baselines
+| | Laps finished | Lap time |
+|---|---|---|
+| **Standard simulator** | | |
+| Pure Pursuit, tuned | 40 of 40 | 12.6% less |
+| Residual SAC | 78 of 80 | **16.2% less** |
+| Residual SAC on the tuned controller, with safety filter | 80 of 80 | **17.1% less** |
+| **Tyres with a grip limit** | | |
+| Pure Pursuit, retuned | 160 of 160 | 10.7% more |
+| Residual SAC from the standard simulator | 0 of 320 | |
+| Residual SAC trained with a grip limit | 306 of 320 | **4.1% more** |
 
-Each controller ran 10 laps per map. Every lap started at standstill from a random point on
-the centerline, and the lap time includes that standing start. The protocol matches the
-[Unifying F1TENTH benchmark](https://arxiv.org/abs/2402.18558) (Evans et al., 2024), so the
-published numbers can be compared directly.
+All results are in simulation. Lap times are averages over four tracks, relative to standard Pure Pursuit.
 
-Mean ± std lap time, in seconds:
+## Why add RL to a classical controller?
 
-| Method | AUT | ESP | GBR | MCO |
-|---|---|---|---|---|
-| Pure Pursuit on min-curvature raceline (ours) | 17.12 ± 0.09 | 36.74 ± 0.12 | 31.94 ± 0.12 | 28.86 ± 0.09 |
-| Kinematic LTV-MPC on min-curvature raceline (ours) | **17.03 ± 0.13** | **36.51 ± 0.14** | **31.52 ± 0.15** | **28.53 ± 0.11** |
-| Optimisation + tracking (Pure Pursuit), published | 16.79 | 35.92 | 31.24 | 28.08 |
-| MPCC, published | 16.87 | 39.13 | 35.40 | 31.53 |
-| Follow-the-gap, published | 19.10 | 45.78 | 39.34 | 34.99 |
-| End-to-end DRL (TD3), published | 19.94 | 46.37 | 40.22 | 34.93 |
+Pure Pursuit [[3]](#ref-3) follows a racing line planned offline [[2]](#ref-2). It is reliable, but it knows nothing about tyre slip, actuator lag or how much room is left on the track. End-to-end RL can learn those things, and has beaten expert players in racing games [[4]](#ref-4), [[5]](#ref-5), but it has to learn to drive from nothing. Residual RL keeps the controller and learns only the correction [[6]](#ref-6), [[7]](#ref-7). It has already been used for F1TENTH [[1]](#ref-1) racing, in simulation [[8]](#ref-8) and on a real car [[9]](#ref-9). This project asks how much it adds over a well-tuned controller, and how much of that is real.
 
-* All 80 laps finished with no collisions.
-* Our Pure Pursuit is 2.0 to 2.8% slower than the published Pure Pursuit, and our MPC is
-  0.9 to 1.6% slower. Both are faster than the published MPCC and end-to-end DRL numbers.
-* The MPC tracks the raceline more tightly than Pure Pursuit: 0.055 to 0.075 m mean lateral
-  error against 0.096 to 0.109 m. It costs about 27 ms per step against 0.06 ms
-  (cvxpy + OSQP, one CPU core), which still fits the 40 ms budget at 25 Hz.
-* Raw per-lap data: [`results/baselines_laps.csv`](results/baselines_laps.csv).
-  Summary: [`results/baselines_summary.csv`](results/baselines_summary.csv).
-
-![One lap on AUT](results/lap_aut.png)
-
-**Why we are a little slower than the published numbers.** The remaining 1 to 3% gap is
-consistent across maps, which points to setup differences rather than a bug. The published
-run used a different simulator build (Euler integration, its own map smoothing and width
-clipping), while ours uses f1tenth_gym v1.0 with RK4 and the raw benchmark centerlines. The
-planned flying-lap times of our racelines (16.07 s, 35.31 s, 30.37 s and 27.44 s) are below
-the published measured times, so the racelines themselves are not the bottleneck.
+| Classical problem | What I used | Measured result |
+|---|---|---|
+| Speed is set by a cautious plan | Residual SAC on top of Pure Pursuit | 16.2% less lap time than standard Pure Pursuit, 4.2% less than a tuned one |
+| Pushing harder causes crashes | A filter that simulates 1.5 s ahead | 0 crashes in 440 laps by 11 controllers |
+| Commands arrive late | Randomised training and a 4-frame history | 98% of laps finished with 80 ms extra delay; Pure Pursuit finishes 10% |
+| Tyres run out of grip | Retraining on tyres with a grip limit | 96% of laps finished, 6.0% less lap time than Pure Pursuit retuned for those tyres |
 
 ## How it works
 
-```
-maps/<track>/            occupancy grid + centerline (+ generated raceline)
-        │
-        ▼
-f1tenth_rl/raceline.py   min-curvature QP  →  friction-limited speed profile
-        │
-        ▼
-f1tenth_rl/controllers/  Pure Pursuit | LTV-MPC    (later: + residual SAC/PPO, safety filter)
-        │  (steer, target speed) @ 25 Hz
-        ▼
-f1tenth_rl/sim.py        f1tenth_gym single-track model @ 100 Hz, lap timing, collisions
-        │
-        ▼
-f1tenth_rl/evaluation.py random-start laps → metrics → results/
-```
+Pure Pursuit proposes a steering angle and speed 25 times a second. The policy adds a small correction. A policy that outputs zero is exactly Pure Pursuit, so training starts from a car that already drives.
 
-**Raceline** ([`raceline.py`](f1tenth_rl/raceline.py)). This is the minimum-curvature method
-of Heilmeier et al. (2019), using TUM's `trajectory_planning_helpers`. A QP picks a lateral
-offset for every centerline point that minimises total squared curvature, while keeping a
-0.55 m margin to each wall. A forward and backward pass then builds the fastest speed
-profile within a friction-scaled g-g limit (mu = 0.9, 8.5 m/s² lateral and longitudinal, top
-speed 8 m/s). These are the benchmark's settings.
+![Control loop: raceline, Pure Pursuit plus SAC correction, safety filter, car](docs/img/control-loop.svg)
 
-**Pure Pursuit** ([`pure_pursuit.py`](f1tenth_rl/controllers/pure_pursuit.py)). The lookahead
-distance is 0.8 m + 0.6 m × v/8. The controller steers along the arc through the lookahead
-point and commands the raceline speed, capped by the lateral-friction limit at the current
-steering angle.
+| Part | Details |
+|---|---|
+| Policy sees | 80 numbers: 54 LiDAR sectors, speed, yaw rate, slip, steering, last command, tracking error, raceline curvature and speed up to 10 m ahead, and the Pure Pursuit command |
+| Policy does | Adds up to ±0.10 rad of steering and ±2 m/s of speed. Later versions scale the speed by 0.64 to 1.57 instead |
+| Reward | Metres gained along the track, minus small costs for large or jerky corrections, minus 10 for a crash. [Explained below](#the-reward) |
+| Algorithm | SAC [[10]](#ref-10), two 256-unit layers, 500,000 driving steps on four tracks. Compared with residual and end-to-end PPO [[11]](#ref-11), all from Stable-Baselines3 [[12]](#ref-12) |
+| Simulator | F1TENTH gym with the CommonRoad single-track car model [[19]](#ref-19) and four tracks from a published benchmark [[20]](#ref-20) |
 
-**Kinematic LTV-MPC** ([`mpc.py`](f1tenth_rl/controllers/mpc.py)). The model is a kinematic
-bicycle, re-linearised every step around the time-parametrised raceline, with 10 knots at
-0.1 s and steering, steering-rate, acceleration and speed limits. It is built once as a
-parametrised cvxpy problem and solved with OSQP warm starts. Two details mattered:
+### The reward
 
-1. *Reference spacing.* Reference knots are spaced by the speed the car can actually reach,
-   not the planned speed. Without this, a standing start asks the car to reach points metres
-   away, the solver cuts the corner, and the car hit a wall in 1 of 3 GBR trials.
-2. *Speed-loop lag.* The gym tracks speed commands with a proportional loop whose time
-   constant is about 0.2 s. Commanding the planned speed two knots (0.2 s) ahead cut MPC lap
-   times by 2 to 3%. The same speed preview made Pure Pursuit slightly slower, so only the
-   MPC uses it. Unmodelled lag like this is the kind of mismatch the Stage 2 residual policy
-   is meant to learn.
+$$r_t = \frac{\Delta s_t}{v_{\max}\,\Delta t} - 0.05\,\lVert a_t\rVert^2 - 0.05\,\lVert a_t - a_{t-1}\rVert^2 - 10\cdot\mathbf{1}[\text{crash}]$$
 
-**Simulator wrapper** ([`sim.py`](f1tenth_rl/sim.py)). This wraps f1tenth_gym v1.0
-(gymnasium API, single-track dynamic model, 100 Hz physics) and adds a 25 Hz control rate,
-random starts, wrap-safe progress tracking along the centerline, and a footprint-vs-map
-collision check on top of the gym's LiDAR time-to-collision check. Every later stage uses
-this wrapper, so RL results stay comparable with the table above.
+| Term | What it means | Points in a 40 s episode, Pure Pursuit | Residual SAC |
+|---|---|---:|---:|
+| Progress | Metres gained along the track, scaled so that 8 m/s earns 1 per step | 776.9 | 925.9 |
+| Correction size | Stay with Pure Pursuit unless a change pays for itself | 0 | −57.9 |
+| Change since the last step | Move the correction smoothly | 0 | −4.8 |
+| Crash | 10 points, and the episode ends | 0 | 0 |
 
-## Stages 2 to 4 results
+With a discount of 0.99, a steady reward is worth 100 times one step. For the trained policy that is about 86 points, so a crash really costs about 96: the 10-point fine plus the driving that no longer happens. Runs trained with the safety filter also pay 0.3 for each step it takes over. No term mentions tyre grip, which is how the policy could exploit the simulator without the reward showing it.
 
-All numbers use the Stage 1 protocol: 10 random standing-start laps per map with seed 12345,
-and the best checkpoint of each run. Lap times are relative to Stage 1 Pure Pursuit,
-averaged over AUT, ESP, GBR and MCO, finished laps only (lower is faster). Models are in
-[`results/models/`](results/models).
+The [project page](https://svvetal.github.io/f1tenth-residual-rl/#reward) derives each term. The numbers come from [`scripts/measure_reward.py`](scripts/measure_reward.py), averaged over the four training tracks.
 
-**Stage 2: residual RL** ([`results/stage2.md`](results/stage2.md))
+![Reward per step along one lap: the policy earns more than Pure Pursuit in the corners and pays a small steady cost](docs/img/chart-reward.png)
 
-| Method | seeds | lap time vs Stage 1 PP | crashes |
-|---|---|---|---|
-| Pure Pursuit (Stage 1) | 1 | 1.000 | 0/40 |
-| Pure Pursuit, tuned speed knobs | 1 | 0.874 | 0/40 |
-| End-to-end PPO (LiDAR + odometry, 5M steps) | 1 | 0.918 | 4/40 |
-| PPO residual on Pure Pursuit (2M steps) | 2 | 0.862 | 2/80 |
-| SAC residual on Pure Pursuit (0.5M steps) | 2 | **0.837** | 2/80 |
-| SAC residual on tuned Pure Pursuit | 1 | **0.795** | 4/40 |
+**Training**
 
-SAC passes the tuned Pure Pursuit after about 75k environment steps, and PPO after about
-300k. Without the filter, longer training trades reliability for speed: the final
-checkpoints of two runs stopped finishing ESP and GBR.
+![Training loop: drive, score, store, learn, with timed laps every 25,000 steps](docs/img/training-loop.svg)
 
-![Learning curves](results/stage2_learning_curves.png)
+**Safety filter**
 
-**Stage 3: safety filter** ([`results/stage3.md`](results/stage3.md), second seed in
-[`results/stage3_seeds.md`](results/stage3_seeds.md)). With the filter, all
-9 controllers finished all 360 laps. The cost is 0.1 to 4% of lap time; the reckless Pure
-Pursuit, which crashes every lap on its own, gets 0.869 with the filter. The safest fast
-controller is SAC residual on the tuned base plus the filter: 0.827 and 0.831 on two seeds,
-with 0 crashes, 5% faster than tuned Pure Pursuit. Without the filter the same policies crash
-4 and 9 times in 40 laps. A policy trained with the filter in the loop is just as
-fast with the filter, but crashes 30/40 laps without it: it learns to lean on the filter.
-The filter's rollout matches the simulator to within micrometres
-(`tests/test_safety.py`). Getting there needed the gym's 20 ms steering delay on every
-predicted step, and its speed and steering loops held across the RK4 stages.
+![Safety filter: simulate 1.5 s ahead, send the command if clear of walls, otherwise send the backup](docs/img/safety-filter.svg)
 
-![Safety filter on AUT](results/figures/filter_aut.gif)
+This is the backup-controller form of a predictive safety filter [[13]](#ref-13), [[14]](#ref-14).
 
-**Stage 4: robustness** ([`results/stage4.md`](results/stage4.md), seeds pooled in
-[`results/stage4_by_method.md`](results/stage4_by_method.md)). The table shows laps finished out of 20 (5 per map) with the filter off,
-averaged over seeds. "Scaling" runs let the residual scale the base speed by 0.64× to 1.57×,
-in place of the ±2 m/s additive residual.
+## Results
 
-| Controller | seeds | nominal | 80% grip | 65% grip | +80 ms delay | 70% grip + 80 ms + noise | nominal lap time |
-|---|---|---|---|---|---|---|---|
-| Pure Pursuit (Stage 1) | 1 | 20 | 20 | 0 | 2 | 0 | 1.000 |
-| Pure Pursuit, tuned | 1 | 20 | 1 | 0 | 0 | 0 | 0.874 |
-| SAC, nominal training | 1 | 20 | 15 | 0 | 0 | 0 | 0.835 |
-| SAC + DR, scaling | 2 | 20 | 18 | 9.5 | 13 | 8 | 0.864 |
-| SAC + DR + 4-frame history, scaling | 3 | 19.7 | 14.7 | 8.3 | **19.7** | 6.7 | 0.842 |
-| Privileged SAC teacher, scaling | 1 | 20 | 14 | 10 | 14 | 8 | 0.819 |
-| GRU student distilled with DAgger | 1 | 20 | **20** | 10 | 14 | 8 | **0.819** |
-| Recurrent PPO + DR (±2 m/s) | 1 | 19 | 5 | 0 | 1 | 1 | 0.881 |
-| Recurrent PPO + DR, scaling (stopped at 1.8 of 2 M steps) | 1 | 20 | 17 | 0 | 17 | **12** | 0.928 |
+### Faster than a tuned classical controller
 
-* **Memory handles actuation delay.** With 80 ms extra delay, the 4-frame history finishes
-  98% of laps on every seed. Memoryless randomised SAC finishes 65%, and Pure Pursuit 10%.
-* **The distilled GRU student matches its privileged teacher** (0.819) without seeing the
-  true conditions, and is steadier than the teacher at 80% grip.
-* **The combined perturbation and very low grip are not solved.** Every scaling policy
-  finishes 7 to 8 of 20 laps in the combined case. An earlier ±2 m/s history policy
-  finished 14, but three new seeds finished 3, 8 and 9, so that result was seed luck.
-  Letting the residual scale speed raised 65%-grip completion from 5–9 to 8–10 laps.
-* **Recurrent PPO trades speed for steadiness.** With the scaling residual it finishes 12 of 20
-  laps in the combined case, the most of any method (one seed), but laps at 0.928, slower than
-  every SAC variant. Its run ended at 1.8 of 2 M steps, and
-  the saved best checkpoint is from 1.6 M steps (`results/models/rppo_residual_dr_scale_s0/NOTE.md`).
+![Lap time of each controller relative to Pure Pursuit, by track](docs/img/chart-pace.png)
 
-![80 ms delay on GBR](results/figures/delay_gbr.gif)
+Beating the standard controller proves little, because its speed profile is cautious. I grid-searched its speed settings first and compared against the fastest crash-free version. Residual SAC is 16.2% quicker than standard Pure Pursuit and 4.2% quicker than the tuned one (two training seeds, 78 of 80 laps finished).
 
-![Robustness race on GBR](results/figures/robust_gbr.gif)
+### The safety filter removed every crash
 
-## Stage 5 results: stress tests and a simulator limitation
+![Crash rate with and without the filter](docs/img/chart-filter.png)
 
-### Important limitation: the simulator's tyres never run out of grip
+With the filter on, 11 controllers drove 440 laps on the training tracks without a crash, for 0.1 to 4% more lap time. Policies trained with the filter always on learned to lean on it, and crashed in 70% of laps without it.
 
-The f1tenth_gym single-track model uses linear tyres: lateral force keeps growing with slip
-angle, so there is no grip ceiling. A real tyre with the simulator's friction (μ ≈ 1.05) holds
-about 1 g in a corner. Lateral acceleration on one lap each of AUT and GBR:
+### Memory handles delay
 
-| Controller | 95th percentile | Peak | Typical front slip |
-|---|---|---|---|
-| Stage 1 Pure Pursuit | 1.1–1.3 g | ~2 g | 0.2 rad |
-| Tuned Pure Pursuit | 2.3–2.8 g | 4.5–5.4 g | 0.33 rad |
-| SAC residual + safety filter | 2.7–3.1 g | 4–6.6 g | 0.5 rad |
-| SAC + DR + 4-frame history | 2.0–2.4 g | ~4 g | 0.33 rad |
+![Laps finished under changed conditions](docs/img/chart-robust.png)
 
-So **part of the 13–20% speed-up over Stage 1 Pure Pursuit comes from using grip a real car
-does not have**, and the tuned Pure Pursuit bar (0.874) exploits the same flaw. To measure it,
-a follow-up test uses a saturating
-Fiala brush tyre that matches the simulator at small slip but caps grip. Laps finished of 20 (seeds pooled):
+Training draws new friction, delay and sensor noise for every episode [[15]](#ref-15), [[16]](#ref-16). A policy that also sees its last four observations finished 98% of laps with 80 ms of extra actuation delay, on three training seeds. Pure Pursuit finished 10%. Low grip and delay together remain unsolved. A student network trained by a teacher that knows the true conditions [[17]](#ref-17), [[18]](#ref-18) was the best all-rounder on tracks it had never seen.
 
-| Controller | gym tyres | ceiling 2.0 g | 1.5 g | 1.25 g | 1.5 g + sliding friction + friction circle |
-|---|---|---|---|---|---|
-| Pure Pursuit (Stage 1) | 20 | 20 | 14 | 8 | 14 |
-| Pure Pursuit (tuned) | 20 | 0 | 0 | 0 | 0 |
-| End-to-end PPO | 17 | 8 | 1 | 0 | 0 |
-| Every residual policy (SAC, PPO, DR, history, teacher, student, recurrent PPO) | 17–20 | 0–1 | 0 | 0 | 0 |
+### New tracks and faults
 
-The safety filter does not help, because its internal model has the same unlimited tyres.
-Friction randomisation does not help either, because scaling μ does not add a ceiling.
+![Lap time and laps finished on four unseen tracks](docs/img/chart-unseen.png)
 
-The results in this README are kept as they are and should be read as results *for this
-simulator*. The fix, which is left as future work, is to train and filter with a saturating
-tyre model (or a randomised grip ceiling) and to retune Pure Pursuit to respect it.
+On four longer tracks that were never used in training, residual SAC keeps an 8% advantage over Pure Pursuit. The filter also handles a motor that runs 10% too fast, which crashes tuned Pure Pursuit on every lap. It is only as good as its model, though: with less grip than it assumes, it can make things worse.
 
-### Unseen tracks
+### Finding and fixing a simulator exploit
 
-Budapest, Hockenheim, Monza and Oschersleben from
-[f1tenth_racetracks](https://github.com/f1tenth/f1tenth_racetracks) (fetched by
-`scripts/fetch_unseen_tracks.py`; GPL-3, so not bundled). No controller was trained or tuned on
-them. They are 3–4× longer than the training maps. 5 random-start laps per track, full table in
-`results/stage5_unseen.md`. Lap time is relative to Stage 1 Pure Pursuit on the same track.
+The simulator's tyres never run out of grip: the harder the car corners, the more they push back. The car's friction would allow about 1 g of cornering. Residual SAC spends 29% of a lap above that and peaks at 2.3 to 2.6 g, a known kind of simulator exploit [[21]](#ref-21) and a form of reward hacking [[22]](#ref-22).
 
-| Controller | nominal, no filter | nominal, filter | 80% grip + 40 ms, no filter | 80% grip + 40 ms, filter |
-|---|---|---|---|---|
-| Pure Pursuit (Stage 1) | 13/20 · 1.000 | 20/20 · 1.002 | 8/20 · 1.016 | 10/20 · 1.022 |
-| Pure Pursuit (tuned) | 10/20 · 0.944 | 19/20 · 0.948 | 5/20 · 0.987 | 5/20 · 0.990 |
-| SAC residual (2 seeds) | 36/40 · 0.919 | 40/40 · 0.928 | 29/40 · 0.937 | 19/40 · 0.957 |
-| SAC on tuned base | 15/20 · 0.903 | 20/20 · 0.925 | 11/20 · 0.928 | 4/20 · 0.963 |
-| End-to-end PPO | 19/20 · 0.969 | 20/20 · 0.985 | 2/20 · 1.108 | 0/20 |
-| SAC + DR + 4-frame history (3 seeds) | 52/60 · 0.955 | 56/60 · 0.963 | 51/60 · 0.955 | 50/60 · 0.974 |
-| Privileged teacher | 20/20 · 0.906 | 20/20 · 0.918 | 20/20 · 0.937 | 19/20 · 0.953 |
-| GRU student | 20/20 · 0.902 | 20/20 · 0.918 | 20/20 · 0.918 | 11/20 · 0.945 |
+![Share of a lap spent above each lateral acceleration](docs/img/chart-cornering.png)
 
-* **Residual policies transfer to new tracks**, keeping a 5–10% lap-time gain, which is smaller
-  than on the training maps. The end-to-end policy transfers worst.
-* **The filter fixes nominal crashes on new tracks** (it brought Pure Pursuit from 13 to 20 of 20),
-  but **with a model mismatch it can make things worse**: at 80% grip it lowered completion for
-  several policies (the student fell from 20 to 11), because it plans with nominal grip and
-  steers into a backup manoeuvre that the slippery car cannot follow.
-* **The GRU student and teacher are the most robust**, finishing every lap under reduced grip and
-  delay on tracks they never saw.
+I replaced the tyres with a standard model that saturates, a Fiala brush tyre [[23]](#ref-23), [[24]](#ref-24), and drove the same policies again. Every lap ended in a crash.
 
-### Actuator and sensor faults
+So I trained the residual policy again, on four versions of the car with different grip limits, and retuned Pure Pursuit on the same four. I then tested both on tyres neither had seen. Pure Pursuit became reliable by slowing down. The new policy finished 306 of 320 laps and was 6.0% faster than the retuned controller, on both training seeds.
 
-Perturbations never seen in training, on the four training maps, 5 random-start laps each
-(full table: `results/stage5_stress.md`). Laps finished of 20 · relative lap time:
+![Laps finished as the tyres become realistic](docs/img/chart-grip.png)
 
-| Controller | nominal | steer offset 3° | motor 10% fast | payload + 80% grip + 1° offset |
-|---|---|---|---|---|
-| Pure Pursuit (tuned) | 20 · 0.874 | 14 · 0.905 | 0 | 0 |
-| Pure Pursuit (tuned) + filter | 20 · 0.887 | 16 · 0.925 | 20 · 0.846 | 15 · 0.915 |
-| SAC residual | 20 · 0.835 | 20 · 0.846 | 14 · 0.765 | 13 · 0.842 |
-| SAC residual + filter | 20 · 0.842 | 20 · 0.855 | 20 · 0.799 | 20 · 0.861 |
-| SAC on tuned base | 18 · 0.796 | 8 · 0.818 | 0 | 0 |
-| SAC on tuned base + filter | 20 · 0.828 | 19 · 0.847 | 20 · 0.799 | 18 · 0.851 |
-| SAC + DR + history (3 seeds, mean) | 19.7 · 0.842 | 13.7 · 0.850 | 14.3 · 0.764 | 18.3 · 0.853 |
-| SAC + DR + history + filter (3 seeds) | 20 · 0.848 | 18.7 · 0.863 | 20 · 0.798 | 20 · 0.864 |
-| GRU student | 20 · 0.819 | 16 · 0.827 | 15 · 0.756 | 16 · 0.835 |
-| GRU student + filter | 20 · 0.833 | 20 · 0.842 | 20 · 0.798 | 20 · 0.852 |
+### ROS 2
 
-* **The safety filter is what makes faults survivable.** A motor that runs 10% faster than
-  commanded crashes every lap of the tuned Pure Pursuit and of SAC on the tuned base; with the
-  filter every controller finishes 19–20 of 20. Under these faults the filter's model still
-  has the right grip, which is the case it was built for, unlike the low-grip tests above.
-* **A weak motor (85%) and 1° steering offset are harmless** for every controller; they only
-  cost lap time.
-* **Two perturbations have no effect, for known reasons.** 30% LiDAR dropout (beams return max
-  range) is removed by the min-pooling of the 1080 beams into 54. A 30% payload scales mass
-  and yaw inertia together, which leaves the single-track model's equations unchanged.
+![Pure Pursuit and residual SAC in the F1TENTH ROS 2 simulator](results/ros/gbr_pp_vs_sac.gif)
 
-## ROS 2 deployment: the policies run unchanged in f1tenth_gym_ros
+The same policies run as a ROS 2 [[25]](#ref-25) Humble node in the official F1TENTH simulator, from `/scan` and `/ego_racecar/odom` to `/drive`. For residual SAC, average lap times on the four tracks were within 0.05 s of my training simulator ([table](results/ros/ros_vs_python.md), [videos](results/ros/videos)).
 
-![Pure Pursuit vs SAC residual in the F1TENTH ROS 2 simulator](results/ros/gbr_pp_vs_sac.gif)
+## What I learned
 
-The trained controllers also drive the official F1TENTH ROS 2 simulator
-([f1tenth_gym_ros](https://github.com/f1tenth/f1tenth_gym_ros), `dev-humble`, RViz), through
-`ros/rl_drive_node.py`: it subscribes to `/scan` and `/ego_racecar/odom`, runs the policy at
-25 Hz and publishes `/drive` (`AckermannDriveStamped`). The bridge runs its own physics in
-wall-clock time, and the node rebuilds the policy's state from what ROS publishes (it has no
-direct access to slip or the actual steering angle). Every ROS lap finished, and lap times
-agree with this repo's Python simulator from the same starts:
+- **Tune the baseline before claiming a win.** Most of my first speed-up disappeared once Pure Pursuit was tuned properly: 16.2% became 4.2%. The smaller number is the one that says what learning added.
+- **A policy will use whatever the simulator gives it.** My fastest policies cornered at about 2 g, twice what this car's friction allows. I found it by checking a physical quantity, not by looking at reward.
+- **Fix the simulator, not the symptom.** Randomising friction did not help, because the tyres still had no limit. A better safety filter did not rescue the old policies either. Training on tyres that saturate did.
+- **A safety net changes what is learned.** Policies trained with the filter on relied on it. Training without it and adding it afterwards gave policies that were fast and could mostly drive alone.
+- **The last checkpoint is rarely the best one.** SAC kept getting faster and less reliable late in training. I select checkpoints with timed laps in which a crash counts as twice the normal lap time.
 
-| Track | Controller | laps | ROS | Python | difference |
-|---|---|---|---|---|---|
-| GBR | Pure Pursuit | 4 | 31.90 s | 31.96 s | −0.06 s |
-| GBR | Tuned Pure Pursuit | 1 | 28.16 s | 28.28 s | −0.12 s |
-| GBR | SAC residual | 5 | 27.16 s | 27.15 s | +0.01 s |
-| GBR | SAC on tuned base + safety filter | 1 | 27.52 s | 26.80 s | +0.72 s |
-| GBR | GRU student | 1 | 26.72 s | 26.68 s | +0.04 s |
-| AUT / ESP / MCO | SAC residual | 4 each | 13.69 / 31.76 / 24.00 s | 13.65 / 31.73 / 23.95 s | +0.03 to +0.05 s |
-| AUT / ESP / MCO | Pure Pursuit | 3 each | 17.12 / 36.83 / 28.83 s | 17.13 / 36.85 / 28.88 s | −0.01 to −0.05 s |
+## Limits
 
-The filtered run is the exception: the filter's ~8 ms per step runs inside the real-time loop,
-so its commands arrive later than in the lock-stepped Python simulator. RViz videos of every run
-are in [`results/ros/videos/`](results/ros/videos) (top-down laps on all four tracks, a chase
-camera on GBR and the side-by-side above); `ros/record.sh` reproduces them on a hidden Xvfb
-display. The tyre limitation above applies here too, because the ROS bridge uses the same
-single-track gym model.
+- Everything here is simulation. No policy has driven a physical car.
+- The headline speed-up (16.2% and 4.2%) was measured on the simulator's unlimited-grip tyres. The grip-limited result is the more realistic one.
+- The grip-limited policy is faster than retuned Pure Pursuit but less reliable: 306 of 320 laps against 160 of 160. 13 of its 14 crashes came at the lowest grip level, 12 of them on the Great Britain track.
+- Each result uses one to three training seeds. The grip-limited runs used the same four tracks for training and testing, with different tyre limits.
+- Very low grip combined with delay is still unsolved.
 
-## Stages 2 to 4: learning on top of the tracker
-
-**Residual RL** ([`f1tenth_rl/rl/`](f1tenth_rl/rl)). The policy outputs a bounded correction
-of up to ±0.10 rad steering and ±2 m/s speed. That correction is added to the Pure Pursuit
-command, and the result is clipped to the car's limits and to the same 8 m/s top speed as the
-raceline. The observation has these parts:
-
-* 54 LiDAR beams (min-pooled from 1080, 10 m range)
-* speed, yaw rate, slip and steering angle
-* lateral and heading error to the raceline
-* raceline curvature and speed at 8 points up to 10 m ahead
-* the base command and the previous command
-
-The end-to-end PPO reference sees only the LiDAR, odometry and previous-command parts. The
-reward is centerline progress per step, minus small penalties for residual size, action
-jerk and safety-filter interventions, and −10 for a crash. Episodes last 40 s from a random
-standing start on a random track, so the policy learns standing starts and flying laps.
-Training uses Stable-Baselines3. `scripts/train.py` logs lap time against environment
-steps on all four maps with the benchmark protocol.
-
-**A stronger baseline** ([`scripts/tune_pure_pursuit.py`](scripts/tune_pure_pursuit.py)).
-The benchmark's speed profile is conservative (mu = 0.9) compared with the simulated tyres.
-Any policy allowed to go faster beats it, so "beats Pure Pursuit" alone would overstate
-what RL adds. A grid search over Pure Pursuit's two speed knobs, under the same 8 m/s cap,
-finds a setting 12.6% faster than Stage 1 with no crashes. RL results are reported against
-both.
-
-**Predictive safety filter** ([`f1tenth_rl/safety.py`](f1tenth_rl/safety.py)). At every step
-the filter predicts 1.5 s ahead: it applies the proposed command, then hands over to a
-slowed Stage 1 Pure Pursuit. The rollout uses the simulator's own single-track model (RK4,
-speed and steering loops, steering delay), and every footprint pose is checked against the
-map's distance field. If the predicted path comes within 8 cm of a wall, the backup command
-is used instead. This costs about 3 ms per step. Two modelling details turned out to matter.
-First, the gym reports v·cos(β) as speed, not v. Second, the backup's raceline projection
-must be warm-started, because otherwise it can snap to a nearby parallel straight on
-Monaco. The filter can run at evaluation only, or inside training (`--safety-filter`).
-
-**Adaptation** (Stage 4). At every reset, `--randomize` samples these conditions:
-
-* tyre friction from 0.6 to 1.1 × nominal
-* 0 to 2 control steps of extra actuation delay
-* LiDAR noise from 0 to 5 cm
-* odometry noise from 0 to 0.2
-
-Four policies are compared:
-
-1. a memoryless SAC
-2. SAC with a 4-frame history stack
-3. recurrent PPO with an LSTM
-4. a teacher-student pair, where a privileged SAC teacher that sees the true conditions is
-   distilled into a GRU student with DAgger ([`scripts/distill_student.py`](scripts/distill_student.py))
-
-## Quick start
+## Run it
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"            # installs f1tenth_gym v1.0 from GitHub
-# TUM's helpers pin quadprog==0.1.7, which has no wheel for new Pythons; install without deps
+pip install -e ".[rl,dev]"
 pip install --no-deps trajectory-planning-helpers==0.79
 
-python scripts/generate_racelines.py      # writes maps/<track>/<track>_raceline.csv
-python scripts/evaluate_baselines.py      # 10 random-start laps × 2 controllers × 4 maps (~5 min on 4 cores)
-python scripts/plot_baselines.py          # results/racelines.png, results/lap_aut.png
-
-pip install -e ".[rl]"                    # Stage 2+: stable-baselines3, sb3-contrib, torch
-python scripts/train.py --algo sac --mode residual --steps 500000      # settings of every run: results/models/*/config.json
-python scripts/evaluate_rl.py results/models/sac_residual_s*           # Stage 2 table + learning curves
-python scripts/evaluate_safety.py results/models/sac_residual_s1       # Stage 3: with / without the filter
-python scripts/evaluate_robustness.py results/models/sac_residual_dr_* # Stage 4: friction, delay, noise
-python scripts/fetch_unseen_tracks.py                                  # Stage 5: held-out tracks
-python scripts/evaluate_robustness.py RUNS --conditions unseen --filter --prefix stage5_unseen
-python scripts/evaluate_robustness.py RUNS --conditions stress --filter --prefix stage5_stress
-python scripts/visualize_laps.py --track gbr pp pp_tuned results/models/sac_residual_s1   # figure + GIF
-pytest                                     # 27 tests, ~30 s
-
-# ROS 2 Humble + a built f1tenth_gym_ros (dev-humble) workspace in ~/f1tenth_ros_ws, Xvfb, ffmpeg
-ros/record.sh gbr results/models/sac_residual_s1 overview 1 gbr_sac -p start_s:=0.0   # video + lap time
+pytest                                                          # 31 tests
+python scripts/evaluate_rl.py results/models/sac_residual_s*    # lap-time table and learning curves
+python scripts/measure_lateral_g.py                             # the check that found the tyre exploit
+python scripts/make_paper_figures.py                            # every figure in the report
+python scripts/render_videos.py                                 # re-drive and film every scene (needs ffmpeg)
+python scripts/train.py --algo sac --mode residual --steps 500000 --n-envs 3
 ```
 
-Tested with Python 3.13, NumPy 2.x, gymnasium 0.29.1 and cvxpy 1.9 on Linux.
-
-## Repository layout
-
-```
-f1tenth_rl/
-  track.py          Track, Path2D, Raceline: geometry, projection, gym Track adapter
-  raceline.py       min-curvature raceline + speed profile
-  sim.py            RaceSim: single-agent wrapper, lap timing, collisions
-  evaluation.py     benchmark protocol, LapResult, summaries
-  controllers/      Controller interface, PurePursuit, KinematicMPC
-scripts/            generate_racelines.py, evaluate_baselines.py, plot_baselines.py
-maps/               AUT, ESP, GBR, MCO from the Unifying F1TENTH benchmark
-results/            CSVs, tables and figures produced by the scripts
-tests/              geometry, raceline, controller and simulator tests
-```
-
-## Roadmap
-
-| Stage | Weeks | Goal |
-|---|---|---|
-| 1. Simulator and classical baselines | 1–2 | **Done.** Racelines, Pure Pursuit, MPC, benchmark-matched evaluation |
-| 2. Residual RL | 3–5 | **Done.** SAC and PPO residuals on Pure Pursuit (Stable-Baselines3), LiDAR + odometry observations, plus an end-to-end PPO reference |
-| 3. Safety filter | 5–6 | **Done.** Predictive or control-barrier filter on the combined action; crashes with and without it |
-| 4. Adaptation | 6–8 | **Done.** Randomise friction, delay and sensor noise; compare memoryless, GRU and teacher-student policies |
-| 5. Stress tests | 8–9 | **Done.** Unseen tracks, actuator and sensor faults, saturating tyre model (exposed the tyre limitation) |
-| 6. Write-up | 10 | **Done.** [paper/report.pdf](paper/report.pdf), source in `paper/` |
-| ROS 2 deployment | extra | **Done.** Policies run in f1tenth_gym_ros; RViz videos; lap times match the Python sim |
+| Folder | Contents |
+|---|---|
+| `f1tenth_rl/` | Simulator wrapper, racelines, Pure Pursuit, MPC, RL environment, safety filter, tyre models |
+| `scripts/` | Training, evaluation, figures and videos |
+| `results/` | Trained policies and per-lap CSV files behind every number |
+| `ros/` | ROS 2 node, launch files and recording script |
+| `docs/` | Project page and [detailed experiment notes](docs/EXPERIMENTS.md) |
+| `paper/` | [Report](paper/corl/report.pdf) with its LaTeX source |
 
 ## References
 
-* B. D. Evans, R. Trumpp, M. Caccamo, F. Jahncke, J. Betz, H. W. Jordaan, H. A. Engelbrecht.
-  *Unifying F1TENTH Autonomous Racing: Survey, Methods and Benchmarks.* arXiv:2402.18558, 2024.
-  [Code](https://github.com/BDEvan5/f1tenth_benchmarks).
-* A. Heilmeier et al. *Minimum curvature trajectory planning and control for an autonomous
-  race car.* Vehicle System Dynamics, 2019.
-  [trajectory_planning_helpers](https://github.com/TUMFTM/trajectory_planning_helpers).
-* [f1tenth_gym](https://github.com/f1tenth/f1tenth_gym) v1.0.0.
+Numbers match the project page.
 
-## Licence
+1. <a id="ref-1"></a>[F1TENTH: An Open-source Evaluation Environment for Continuous Control and Reinforcement Learning](https://proceedings.mlr.press/v123/o-kelly20a.html). M. O'Kelly, H. Zheng, D. Karthik, R. Mangharam. PMLR 123, 2020.
+2. <a id="ref-2"></a>[Minimum Curvature Trajectory Planning and Control for an Autonomous Race Car](https://portal.fis.tum.de/en/publications/minimum-curvature-trajectory-planning-and-control-for-an-autonomo/). A. Heilmeier, A. Wischnewski, L. Hermansdorfer, et al. Vehicle System Dynamics 58(10), 2020.
+3. <a id="ref-3"></a>[Implementation of the Pure Pursuit Path Tracking Algorithm](https://www.ri.cmu.edu/publications/implementation-of-the-pure-pursuit-path-tracking-algorithm/). R. C. Coulter. CMU-RI-TR-92-01, 1992.
+4. <a id="ref-4"></a>[Super-Human Performance in Gran Turismo Sport Using Deep Reinforcement Learning](https://arxiv.org/abs/2008.07971). F. Fuchs, Y. Song, E. Kaufmann, D. Scaramuzza, P. Dürr. IEEE RA-L 2021.
+5. <a id="ref-5"></a>[Outracing Champion Gran Turismo Drivers with Deep Reinforcement Learning](https://www.nature.com/articles/s41586-021-04357-7). P. R. Wurman, S. Barrett, K. Kawamoto, et al. Nature 602, 2022.
+6. <a id="ref-6"></a>[Residual Reinforcement Learning for Robot Control](https://arxiv.org/abs/1812.03201). T. Johannink, S. Bahl, A. Nair, et al. ICRA 2019.
+7. <a id="ref-7"></a>[Residual Policy Learning](https://arxiv.org/abs/1812.06298). T. Silver, K. Allen, J. Tenenbaum, L. Kaelbling. arXiv 2018.
+8. <a id="ref-8"></a>[Residual Policy Learning for Vehicle Control of Autonomous Racing Cars](https://arxiv.org/abs/2302.07035). R. Trumpp, D. Hoornaert, M. Caccamo. IEEE IV 2023.
+9. <a id="ref-9"></a>[Drive Fast, Learn Faster: On-Board RL for High Performance Autonomous Racing](https://arxiv.org/abs/2505.07321). B. Hildisch, E. Ghignone, N. Baumann, et al. RLJ 2025.
+10. <a id="ref-10"></a>[Soft Actor-Critic: Off-Policy Maximum Entropy Deep Reinforcement Learning with a Stochastic Actor](https://arxiv.org/abs/1801.01290). T. Haarnoja, A. Zhou, P. Abbeel, S. Levine. ICML 2018.
+11. <a id="ref-11"></a>[Proximal Policy Optimization Algorithms](https://arxiv.org/abs/1707.06347). J. Schulman, F. Wolski, P. Dhariwal, A. Radford, O. Klimov. arXiv 2017.
+12. <a id="ref-12"></a>[Stable-Baselines3: Reliable Reinforcement Learning Implementations](https://jmlr.org/papers/v22/20-1364.html). A. Raffin, A. Hill, A. Gleave, et al. JMLR 2021.
+13. <a id="ref-13"></a>[A Predictive Safety Filter for Learning-Based Control of Constrained Nonlinear Dynamical Systems](https://arxiv.org/abs/1812.05506). K. P. Wabersich, M. N. Zeilinger. Automatica 129, 2021.
+14. <a id="ref-14"></a>[Safe Reinforcement Learning with Nonlinear Dynamics via Model Predictive Shielding](https://arxiv.org/abs/1905.10691). O. Bastani. ACC 2021.
+15. <a id="ref-15"></a>[Domain Randomization for Transferring Deep Neural Networks from Simulation to the Real World](https://arxiv.org/abs/1703.06907). J. Tobin, R. Fong, A. Ray, et al. IROS 2017.
+16. <a id="ref-16"></a>[Sim-to-Real Transfer of Robotic Control with Dynamics Randomization](https://arxiv.org/abs/1710.06537). X. B. Peng, M. Andrychowicz, W. Zaremba, P. Abbeel. ICRA 2018.
+17. <a id="ref-17"></a>[Learning Quadrupedal Locomotion over Challenging Terrain](https://arxiv.org/abs/2010.11251). J. Lee, J. Hwangbo, L. Wellhausen, V. Koltun, M. Hutter. Science Robotics 2020.
+18. <a id="ref-18"></a>[A Reduction of Imitation Learning and Structured Prediction to No-Regret Online Learning](https://arxiv.org/abs/1011.0686). S. Ross, G. Gordon, D. Bagnell. AISTATS 2011.
+19. <a id="ref-19"></a>[CommonRoad: Composable Benchmarks for Motion Planning on Roads](https://mediatum.ub.tum.de/node?id=1379638). M. Althoff, M. Koschi, S. Manzinger. IEEE IV 2017.
+20. <a id="ref-20"></a>[Unifying F1TENTH Autonomous Racing: Survey, Methods and Benchmarks](https://arxiv.org/abs/2402.18558). B. D. Evans, R. Trumpp, M. Caccamo, et al. arXiv 2024.
+21. <a id="ref-21"></a>[The Surprising Creativity of Digital Evolution](https://arxiv.org/abs/1803.03453). J. Lehman, J. Clune, D. Misevic, et al. Artificial Life 26(2), 2020.
+22. <a id="ref-22"></a>[Defining and Characterizing Reward Hacking](https://proceedings.neurips.cc/paper_files/paper/2022/file/3d719fee332caa23d5038b8a90e81796-Paper-Conference.pdf). J. Skalse, N. Howe, D. Krasheninnikov, D. Krueger. NeurIPS 2022.
+23. <a id="ref-23"></a>Seitenkräfte am rollenden Luftreifen. E. Fiala. VDI Zeitschrift 96, 1954.
+24. <a id="ref-24"></a>[Tire and Vehicle Dynamics](https://shop.elsevier.com/books/tire-and-vehicle-dynamics/pacejka/978-0-08-097016-5). H. B. Pacejka. Butterworth-Heinemann, 3rd ed., 2012.
+25. <a id="ref-25"></a>[Robot Operating System 2: Design, Architecture, and Uses in the Wild](https://arxiv.org/abs/2211.07752). S. Macenski, T. Foote, B. Gerkey, C. Lalancette, W. Woodall. Science Robotics 2022.
 
-The code is MIT. The maps in `maps/` come from
-[BDEvan5/f1tenth_benchmarks](https://github.com/BDEvan5/f1tenth_benchmarks) under Apache-2.0;
-see [`maps/NOTICE`](maps/NOTICE).
+## Credits
+
+Built on [f1tenth_gym](https://github.com/f1tenth/f1tenth_gym), [Stable-Baselines3](https://github.com/DLR-RM/stable-baselines3) and TUM's [trajectory_planning_helpers](https://github.com/TUMFTM/trajectory_planning_helpers). Maps and protocol come from [Unifying F1TENTH Autonomous Racing](https://arxiv.org/abs/2402.18558). The website uses Barlow and Source Serif 4 ([licences](docs/fonts)). Code is MIT; the maps are Apache-2.0 ([notice](maps/NOTICE)).
