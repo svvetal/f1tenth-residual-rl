@@ -20,7 +20,7 @@
     <p class="lede">A reinforcement learning policy corrects a classical racing controller on a 1:10-scale F1TENTH car in simulation. It was fast, until I gave the tyres a limit. This page covers how it works, how it broke and what fixed it.</p>
     <p class="by"><b>Shubham Vetal</b><br>Robotic Systems Development (MRSD), The Robotics Institute, Carnegie Mellon University</p>
     <ul class="go">
-      <li><a href="https://github.com/svvetal/f1tenth-residual-rl/blob/main/paper/corl/report.pdf">Report (PDF)</a></li>
+      <li><a class="btn" href="project-report.pdf" target="_blank" rel="noopener">Report (PDF)</a></li>
       <li><a href="https://github.com/svvetal/f1tenth-residual-rl">Code and policies</a></li>
       <li><a href="#results">Results</a></li>
       <li><a href="#references">References</a></li>
@@ -312,7 +312,7 @@ pip install --no-deps trajectory-planning-helpers==0.79
 python scripts/evaluate_rl.py results/models/sac_residual_s*   # the main comparison
 python scripts/measure_lateral_g.py                            # the check that found the exploit
 python scripts/render_videos.py race                           # re-drive and film a lap</code></pre>
-  <p>The <a href="https://github.com/svvetal/f1tenth-residual-rl/blob/main/paper/corl/report.pdf">report</a> has the full tables and training settings. The <a href="https://github.com/svvetal/f1tenth-residual-rl/blob/main/docs/EXPERIMENTS.md">experiment log</a> covers every stage, including what did not work.</p>
+  <p>The <a href="project-report.pdf" target="_blank" rel="noopener">report</a> has the full tables and training settings. The <a href="https://github.com/svvetal/f1tenth-residual-rl/blob/main/docs/EXPERIMENTS.md">experiment log</a> covers every stage, including what did not work.</p>
 </section>
 
 <section id="references">
